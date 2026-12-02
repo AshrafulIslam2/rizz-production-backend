@@ -1,6 +1,7 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { addRedirect, cleanSlug, isGoodSlug, SLUG_REDIRECTS_KEY } from './product-slug';
 import { CreateProductMediaDto } from './dto/create-media.dto';
 import {
   CreateProductDto,
@@ -17,9 +18,91 @@ import { UpdateVariantDto } from './dto/update-variant.dto';
 import { UpdateFaqDto } from './dto/update-faq.dto';
 import { UpdateMediaDto } from './dto/update-media.dto';
 
+const SLUG_FIX_MARKER = 'product_slug_fix_v1';
+
 @Injectable()
-export class ProductsService {
+export class ProductsService implements OnModuleInit {
+  private readonly logger = new Logger(ProductsService.name);
+
   constructor(private readonly prisma: PrismaService) {}
+
+  // ── Slugs ─────────────────────────────────────────────────────────────────
+
+  /**
+   * One-time repair of slugs saved before they were cleaned on save — "r"
+   * (the admin form froze the slug at the first letter typed) and
+   * "rizz-Chelsea-…" (capitals). Each gets a clean slug and a 301 from the
+   * old URL. Guarded by a marker so it runs once.
+   */
+  async onModuleInit() {
+    try {
+      const done = await this.prisma.setting.findUnique({ where: { key: SLUG_FIX_MARKER } });
+      if (done) return;
+      const products = await this.prisma.product.findMany({ select: { id: true, slug: true, name: true } });
+      const fixed: string[] = [];
+      for (const p of products) {
+        if (isGoodSlug(p.slug)) continue;
+        const next = await this.uniqueSlug(cleanSlug(p.slug, p.name), p.id);
+        if (next === p.slug) continue;
+        await this.prisma.product.update({ where: { id: p.id } as any, data: { slug: next } });
+        await this.recordSlugRedirect(p.slug, next);
+        fixed.push(`${p.slug} -> ${next}`);
+      }
+      await this.prisma.setting.create({ data: { key: SLUG_FIX_MARKER, value: { fixed, at: new Date().toISOString() } as any } });
+      if (fixed.length) this.logger.log(`Fixed product slugs: ${fixed.join(', ')}`);
+    } catch (e) {
+      this.logger.error(`Product slug repair skipped: ${(e as Error).message}`);
+    }
+  }
+
+  /** { oldSlug: currentSlug } — the storefront 301s old URLs with this. */
+  async slugRedirects(): Promise<Record<string, string>> {
+    const row = await this.prisma.setting.findUnique({ where: { key: SLUG_REDIRECTS_KEY } });
+    const v = row?.value;
+    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, string>) : {};
+  }
+
+  private async saveSlugRedirects(map: Record<string, string>) {
+    await this.prisma.setting.upsert({
+      where: { key: SLUG_REDIRECTS_KEY },
+      update: { value: map as any },
+      create: { key: SLUG_REDIRECTS_KEY, value: map as any },
+    });
+  }
+
+  private async recordSlugRedirect(from: string, to: string) {
+    if (!from || from === to) return;
+    await this.saveSlugRedirects(addRedirect(await this.slugRedirects(), from, to));
+  }
+
+  /** A slug taken by a new or renamed product must stop redirecting elsewhere. */
+  private async releaseSlug(slug: string) {
+    const map = await this.slugRedirects();
+    if (map[slug] === undefined) return;
+    delete map[slug];
+    await this.saveSlugRedirects(map);
+  }
+
+  /** `base`, or `base-2`, `base-3`… — the first not used by another product. */
+  private async uniqueSlug(base: string, excludeId?: string): Promise<string> {
+    for (let i = 1; i < 1000; i++) {
+      const candidate = i === 1 ? base : `${base}-${i}`;
+      const taken = await this.prisma.product.findFirst({
+        where: { slug: { equals: candidate, mode: 'insensitive' }, ...(excludeId ? { NOT: { id: excludeId } } : {}) } as any,
+        select: { id: true },
+      });
+      if (!taken) return candidate;
+    }
+    throw new BadRequestException('Could not find a free slug for this product.');
+  }
+
+  /** Slug to store for a create/update, or undefined when it isn't changing. */
+  private async nextSlug(requested: unknown, name: unknown, currentSlug?: string, productId?: string) {
+    if (requested === undefined && currentSlug !== undefined) return undefined;
+    const clean = cleanSlug(requested, name);
+    if (clean === currentSlug) return undefined;
+    return this.uniqueSlug(clean, productId);
+  }
 
   /**
    * @param visibility  'public' returns only what a customer may see: status
@@ -53,7 +136,8 @@ export class ProductsService {
 
   async findPublicBySlug(slug: string) {
     const product = await this.prisma.product.findFirst({
-      where: { slug, status: 'ACTIVE', is_published: true },
+      // Case-insensitive, so /…/Rizz-Shoe and /…/rizz-shoe find the same product.
+      where: { slug: { equals: slug, mode: 'insensitive' }, status: 'ACTIVE', is_published: true },
       include: {
         variants: true, images: true, media: true, seo: true,
         translations: true, faqs: true, reviews: true, category: true,
@@ -111,7 +195,8 @@ export class ProductsService {
   async create(dto: CreateProductDto) {
     const sku = dto.sku ?? `RIZZ-${Date.now()}`;
     await this.ensureUniqueSku(sku);
-    await this.ensureUniqueSlug(dto.slug);
+    // Cleaned (lowercase, hyphens) and made unique; a meaningless slug like "r" is rebuilt from the name.
+    const slug = (await this.nextSlug(dto.slug ?? '', dto.name)) as string;
 
     if (dto.category_id) {
       await this.ensureCategoryExists(dto.category_id);
@@ -121,11 +206,12 @@ export class ProductsService {
       await this.ensureUniqueSeoSlug(dto.seo.slug);
     }
 
+    await this.releaseSlug(slug);
     return this.prisma.product.create({
       data: {
         sku,
         name: dto.name,
-        slug: dto.slug,
+        slug,
         short_description: dto.short_description,
         description: dto.description,
         key_features: dto.key_features ?? [],
@@ -170,16 +256,24 @@ export class ProductsService {
   }
 
   async update(productId: string, dto: UpdateProductDto) {
-    await this.ensureProductExists(productId);
+    const existing = await this.prisma.product.findUnique({ where: { id: productId } as any });
+    if (!existing) throw new NotFoundException(`Product with id ${productId} not found`);
 
     if (dto.category_id) {
       await this.ensureCategoryExists(dto.category_id);
     }
 
-    return this.prisma.product.update({
-      where: { id: productId } as any,
-      data: dto as any,
-    });
+    const oldSlug = existing.slug;
+    const data: any = { ...dto };
+    const slug = await this.nextSlug(dto.slug, dto.name ?? existing.name, existing.slug, productId);
+    if (dto.slug !== undefined) data.slug = slug ?? existing.slug;
+
+    const updated = await this.prisma.product.update({ where: { id: productId } as any, data });
+    if (slug) {
+      await this.releaseSlug(slug);
+      await this.recordSlugRedirect(oldSlug, slug);
+    }
+    return updated;
   }
 
   async remove(productId: string) {
@@ -200,9 +294,9 @@ export class ProductsService {
       await this.ensureUniqueSku(dto.sku);
     }
 
-    if (dto.slug && dto.slug !== existing.slug) {
-      await this.ensureUniqueSlug(dto.slug);
-    }
+    // Cleaned + unique; the old URL gets a 301 once saved.
+    const oldSlug = existing.slug;
+    const newSlug = await this.nextSlug(dto.slug, dto.name ?? existing.name, existing.slug, productId);
 
     if (dto.category_id && dto.category_id !== existing.category_id) {
       await this.ensureCategoryExists(dto.category_id);
@@ -219,12 +313,12 @@ export class ProductsService {
       return resolved === null ? Prisma.DbNull : resolved;
     };
 
-    return this.prisma.product.update({
+    const updated = await this.prisma.product.update({
       where: { id: productId } as any,
       data: {
         sku: mergeRequired(dto.sku, existing.sku),
         name: mergeRequired(dto.name, existing.name),
-        slug: mergeRequired(dto.slug, existing.slug),
+        slug: newSlug ?? existing.slug,
         short_description: mergeNullable(dto.short_description, existing.short_description),
         description: mergeNullable(dto.description, existing.description),
         key_features: mergeRequired(dto.key_features, existing.key_features),
@@ -262,6 +356,11 @@ export class ProductsService {
         reviews: true,
       },
     });
+    if (newSlug) {
+      await this.releaseSlug(newSlug);
+      await this.recordSlugRedirect(oldSlug, newSlug);
+    }
+    return updated;
   }
 
   async createVariant(productId: string, dto: CreateProductVariantDto) {
@@ -528,11 +627,6 @@ export class ProductsService {
   private async ensureUniqueSku(sku: string): Promise<void> {
     const existing = await this.prisma.product.findUnique({ where: { sku } as any });
     if (existing) throw new BadRequestException('sku must be unique');
-  }
-
-  private async ensureUniqueSlug(slug: string): Promise<void> {
-    const existing = await this.prisma.product.findUnique({ where: { slug } as any });
-    if (existing) throw new BadRequestException('slug must be unique');
   }
 
   private async ensureUniqueSeoSlug(slug: string): Promise<void> {

@@ -59,6 +59,16 @@ export class ProductsController {
     return isAdminRequest(req) ? product : stripInternalFields(product);
   }
 
+  /**
+   * { oldSlug: currentSlug } — the storefront 301-redirects old product URLs
+   * with this. Declared before ':productId' so that route doesn't swallow it.
+   */
+  @Public()
+  @Get('slug-redirects')
+  slugRedirects() {
+    return this.productsService.slugRedirects();
+  }
+
   @Get(':productId')
   findOne(@Param('productId') productId: string) {
     return this.productsService.findOne(productId);

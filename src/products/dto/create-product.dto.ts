@@ -65,9 +65,12 @@ export class CreateProductVariantDto {
   @IsNotEmpty()
   variant_name!: string;
 
+  /** Leave out to follow the product's Regular Price. */
+  @IsOptional()
   @IsNumber()
-  price!: number;
+  price?: number;
 
+  /** Ignored — discounts come from campaigns. Accepted so old clients don't break. */
   @IsOptional()
   @IsNumber()
   sale_price?: number;

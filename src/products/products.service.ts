@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PricingService } from '../pricing/pricing.service';
 import { addRedirect, cleanSlug, isGoodSlug, SLUG_REDIRECTS_KEY } from './product-slug';
 import { CreateProductMediaDto } from './dto/create-media.dto';
 import {
@@ -24,7 +25,10 @@ const SLUG_FIX_MARKER = 'product_slug_fix_v1';
 export class ProductsService implements OnModuleInit {
   private readonly logger = new Logger(ProductsService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly pricing: PricingService,
+  ) {}
 
   // ── Slugs ─────────────────────────────────────────────────────────────────
 
@@ -265,15 +269,59 @@ export class ProductsService implements OnModuleInit {
 
     const oldSlug = existing.slug;
     const data: any = { ...dto };
+    // Product-level discounts are gone — campaigns own every discount.
+    delete data.sale_price;
+    delete data.compare_at_price;
     const slug = await this.nextSlug(dto.slug, dto.name ?? existing.name, existing.slug, productId);
     if (dto.slug !== undefined) data.slug = slug ?? existing.slug;
 
-    const updated = await this.prisma.product.update({ where: { id: productId } as any, data });
+    const priceChanged = dto.price !== undefined && dto.price !== existing.price;
+    const costChanged = dto.production_price !== undefined && dto.production_price !== (existing as any).production_price;
+    if (dto.price !== undefined && !(Number(dto.price) > 0)) {
+      throw new BadRequestException('Regular Price must be more than zero.');
+    }
+    if (dto.production_price !== undefined && dto.production_price !== null && Number(dto.production_price) < 0) {
+      throw new BadRequestException('Production Price cannot be negative.');
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const row = await tx.product.update({ where: { id: productId } as any, data });
+      if (priceChanged || costChanged) await this.syncFollowingVariants(tx, productId, existing, row);
+      return row;
+    });
     if (slug) {
       await this.releaseSlug(slug);
       await this.recordSlugRedirect(oldSlug, slug);
     }
     return updated;
+  }
+
+  /**
+   * Variants that follow the product take its new Regular / Production Price.
+   * Variants with their own price (override) are left exactly as they are.
+   */
+  private async syncFollowingVariants(tx: Prisma.TransactionClient, productId: string, before: any, after: any) {
+    const history: any[] = [];
+    if (before.price !== after.price && after.price !== null && after.price !== undefined) {
+      const res = await tx.productVariant.updateMany({
+        where: { product_id: productId, price_override: false } as any,
+        data: { price: after.price },
+      });
+      history.push({ product_id: productId, field: 'price', from_value: before.price, to_value: after.price, note: `Regular Price — ${res.count} following variant(s) updated, own-price variants unchanged` });
+    }
+    if (before.production_price !== after.production_price) {
+      const res = await tx.productVariant.updateMany({
+        where: { product_id: productId, cost_override: false } as any,
+        data: { production_price: after.production_price ?? null } as any,
+      });
+      history.push({ product_id: productId, field: 'production_price', from_value: before.production_price, to_value: after.production_price, note: `Production Price — ${res.count} following variant(s) updated, own-cost variants unchanged` });
+    }
+    await this.pricing.record(history, tx);
+  }
+
+  async priceHistory(productId: string) {
+    await this.ensureProductExists(productId);
+    return this.pricing.history(productId);
   }
 
   async remove(productId: string) {
@@ -366,14 +414,29 @@ export class ProductsService implements OnModuleInit {
   async createVariant(productId: string, dto: CreateProductVariantDto) {
     await this.ensureProductExists(productId);
     await this.ensureUniqueVariantSku(dto.sku);
+    const product: any = await this.prisma.product.findUnique({ where: { id: productId } as any });
 
-    return this.prisma.productVariant.create({
+    // No price given = follow the product. A price equal to the product's
+    // also follows it, so a later product price change carries through.
+    const productPrice = product?.price ?? null;
+    const productCost = product?.production_price ?? null;
+    const givenPrice = dto.price === undefined || dto.price === null ? null : Number(dto.price);
+    const price = givenPrice ?? productPrice;
+    if (price === null || !(price > 0)) {
+      throw new BadRequestException('Set the product Regular Price in the Price tab first, or give this variant its own price.');
+    }
+    const givenCost = dto.production_price === undefined || dto.production_price === null ? null : Number(dto.production_price);
+    const cost = givenCost ?? productCost;
+
+    const created = await this.prisma.productVariant.create({
       data: {
         product_id: productId,
         sku: dto.sku,
         variant_name: dto.variant_name,
-        price: dto.price,
-        sale_price: dto.sale_price,
+        price,
+        price_override: givenPrice !== null && givenPrice !== productPrice,
+        production_price: cost,
+        cost_override: givenCost !== null && givenCost !== productCost,
         stock_qty: dto.stock_qty ?? 0,
         attributes: dto.attributes as Prisma.InputJsonValue,
         barcode: dto.barcode,
@@ -381,21 +444,55 @@ export class ProductsService implements OnModuleInit {
         status: dto.status,
       } as any,
     });
+    if ((created as any).price_override || (created as any).cost_override) {
+      await this.pricing.record([
+        (created as any).price_override && { product_id: productId, variant_id: created.id, field: 'price', from_value: productPrice, to_value: price, note: 'Own price on a new variant' },
+        (created as any).cost_override && { product_id: productId, variant_id: created.id, field: 'production_price', from_value: productCost, to_value: cost, note: 'Own cost on a new variant' },
+      ].filter(Boolean) as any[]);
+    }
+    return created;
   }
 
   async updateVariant(productId: string, variantId: string, dto: UpdateVariantDto) {
     await this.ensureVariantBelongsToProduct(variantId, productId);
+    const existing: any = await this.prisma.productVariant.findUnique({ where: { id: variantId } as any });
+    const product: any = await this.prisma.product.findUnique({ where: { id: productId } as any });
 
-    if (dto.sku) {
-      const existing = await this.prisma.productVariant.findUnique({ where: { id: variantId } as any });
-      if (existing && dto.sku !== existing.sku) {
-        await this.ensureUniqueVariantSku(dto.sku);
-      }
+    if (dto.sku && existing && dto.sku !== existing.sku) {
+      await this.ensureUniqueVariantSku(dto.sku);
     }
 
-    return this.prisma.productVariant.update({
-      where: { id: variantId } as any,
-      data: dto as any,
+    const { follow_product_price, follow_product_cost, sale_price: _ignored, ...rest } = dto as any;
+    const data: any = { ...rest };
+    const history: any[] = [];
+
+    // Price: follow the product, or this variant's own.
+    if (follow_product_price) {
+      if (product?.price === null || product?.price === undefined) throw new BadRequestException('This product has no Regular Price to follow yet.');
+      data.price = product.price;
+      data.price_override = false;
+    } else if (dto.price !== undefined) {
+      if (!(Number(dto.price) > 0)) throw new BadRequestException('Price must be more than zero.');
+      data.price_override = Number(dto.price) !== product?.price;
+    }
+    if (follow_product_cost) {
+      data.production_price = product?.production_price ?? null;
+      data.cost_override = false;
+    } else if (dto.production_price !== undefined) {
+      data.cost_override = dto.production_price !== null && Number(dto.production_price) !== (product?.production_price ?? null);
+    }
+
+    if (data.price !== undefined && data.price !== existing?.price) {
+      history.push({ product_id: productId, variant_id: variantId, field: 'price', from_value: existing?.price, to_value: data.price, note: data.price_override ? 'Variant own price' : 'Follows product price' });
+    }
+    if (data.production_price !== undefined && data.production_price !== existing?.production_price) {
+      history.push({ product_id: productId, variant_id: variantId, field: 'production_price', from_value: existing?.production_price, to_value: data.production_price, note: data.cost_override ? 'Variant own cost' : 'Follows product cost' });
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      const row = await tx.productVariant.update({ where: { id: variantId } as any, data });
+      await this.pricing.record(history, tx);
+      return row;
     });
   }
 

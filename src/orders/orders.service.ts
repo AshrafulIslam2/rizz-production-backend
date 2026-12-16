@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { randomInt } from 'crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { CampaignsService } from '../campaigns/campaigns.service';
 import { CheckoutLeadsService } from '../checkout-leads/checkout-leads.service';
@@ -7,6 +8,8 @@ import { CreateOrderDto } from './dto/create-order.dto';
 import {
   ORDER_STATUSES,
   OrderStatus,
+  canMoveStatus,
+  explainStatusMove,
   REASON_REQUIRED_STATUSES,
   fulfillmentForStatus,
   fulfillmentStatusOf,
@@ -36,6 +39,8 @@ import {
   paymentAfterRefund,
   validateRefund,
 } from './order-returns';
+import { PaymentSettingsService } from '../order-payments/payment-settings.service';
+import { advanceAmount, generateTrackingCode, paymentDeadline } from '../order-payments/payment-rules';
 
 /** What each stock state means, for the order's own history. */
 const STOCK_NOTE: Record<string, string> = {
@@ -50,6 +55,7 @@ export class OrdersService {
     private readonly prisma: PrismaService,
     private readonly campaignsService: CampaignsService,
     private readonly checkoutLeadsService: CheckoutLeadsService,
+    private readonly paymentSettings: PaymentSettingsService,
   ) {}
 
   /**
@@ -93,7 +99,10 @@ export class OrdersService {
   async findOne(id: string) {
     const order = await this.prisma.order.findUnique({
       where: { id } as any,
-      include: { history: { orderBy: { created_at: 'asc' } } },
+      include: {
+        history: { orderBy: { created_at: 'asc' } },
+        payments: { orderBy: { created_at: 'desc' } },
+      },
     } as any);
     if (!order) throw new NotFoundException(`Order ${id} not found`);
 
@@ -145,19 +154,29 @@ export class OrdersService {
     });
   }
 
-  async create(dto: CreateOrderDto) {
+  async create(rawDto: CreateOrderDto) {
+    // Prices come from the database, never from the browser. Each line keeps
+    // a snapshot — regular price, campaign, price paid, production cost — so
+    // later price or campaign changes never rewrite an old order.
+    const dto = await this.priceOrder(rawDto);
+
+    // The shop's payment setting at this moment is frozen onto the order, so
+    // changing the setting later never changes what an old order owes.
+    const settings = await this.paymentSettings.get();
+
     // Retried because two checkouts can pick the same number concurrently.
     // P2002 is Prisma's unique-constraint code; anything else rethrows at once
     // so a real failure is never mistaken for a race.
     let order: any;
     for (let attempt = 0; ; attempt++) {
       try {
-        order = await this.createOnce(dto);
+        order = await this.createOnce(dto, settings);
         break;
       } catch (e: any) {
-        const isNumberClash =
-          e?.code === 'P2002' && String(e?.meta?.target ?? '').includes('order_number');
-        if (!isNumberClash || attempt >= 4) throw e;
+        const target = String(e?.meta?.target ?? '');
+        const isClash =
+          e?.code === 'P2002' && (target.includes('order_number') || target.includes('tracking_code'));
+        if (!isClash || attempt >= 4) throw e;
       }
     }
 
@@ -170,7 +189,60 @@ export class OrdersService {
     return order;
   }
 
-  private async createOnce(dto: CreateOrderDto) {
+  private async priceOrder(dto: CreateOrderDto): Promise<CreateOrderDto> {
+    const items: any[] = Array.isArray(dto.items) ? dto.items : [];
+    if (!items.length) throw new BadRequestException('Your cart is empty.');
+    const priced = await this.campaignsService.priceCart(
+      items.map((i) => ({
+        product_id: i?.product_id, slug: i?.slug, variant_id: i?.variant_id,
+        size: i?.size, color: i?.color, quantity: Number(i?.quantity) || 1,
+      })),
+      dto.promo_code,
+      'online',
+    );
+    // A campaign that ended while the customer was on the checkout page would
+    // otherwise charge more than the page showed.
+    if (priced.total > (Number(dto.total) || 0) + 1) {
+      throw new BadRequestException(
+        `Prices have changed since you opened checkout (now ৳${priced.total}). Please review your cart and place the order again.`,
+      );
+    }
+    return {
+      ...dto,
+      items: items.map((i, idx) => {
+        const l = priced.lines[idx];
+        return {
+          ...i,
+          quantity: l.quantity,
+          price: l.unit_price,
+          regular_price: l.regular_price,
+          campaign_id: l.campaign_id,
+          campaign_name: l.campaign_name,
+          production_price: l.production_price,
+          variant_id: l.variant_id,
+          product_id: l.product_id,
+        };
+      }),
+      subtotal: priced.subtotal,
+      discount_amount: priced.discount_amount,
+      shipping_fee: priced.shipping_fee,
+      total: priced.total,
+      campaign_ids: priced.applied_campaigns.map((c) => c.id),
+      free_gifts: priced.free_gifts,
+    };
+  }
+
+  private async createOnce(
+    dto: CreateOrderDto,
+    settings: { mode: string; advance_percent: number; deadline_hours: number; bkash_number: string },
+  ) {
+    // Partial payment only when the shop can actually be paid; otherwise the
+    // order is taken exactly as before, as Cash on Delivery.
+    const partial = settings.mode === 'partial' && !!settings.bkash_number;
+    const advance = partial ? advanceAmount(dto.subtotal, dto.discount_amount ?? 0, settings.advance_percent) : 0;
+    const takesAdvance = partial && advance > 0;
+    const placedAt = new Date();
+
     return this.prisma.$transaction(async (tx) => {
       const order_number = await this.nextOrderNumber(tx);
       const created = await tx.order.create({
@@ -191,9 +263,16 @@ export class OrdersService {
           campaign_ids: dto.campaign_ids ?? [],
           free_gifts: dto.free_gifts ?? undefined,
           total: dto.total,
-          payment_method: dto.payment_method ?? 'COD',
+          payment_method: takesAdvance ? 'bKash advance + COD' : dto.payment_method ?? 'COD',
           notes: dto.notes,
-        },
+          tracking_code: generateTrackingCode(randomInt),
+          payment_mode: takesAdvance ? 'partial' : 'cod',
+          advance_amount: advance,
+          payment_deadline: takesAdvance ? paymentDeadline(placedAt, settings.deadline_hours) : null,
+          // A partial order waits for its advance; everything else starts as
+          // it always has.
+          ...(takesAdvance ? { status: 'awaiting_payment' } : {}),
+        } as any,
       });
 
       // The order holds its goods from the moment it is placed.
@@ -213,7 +292,10 @@ export class OrdersService {
 
       // The audit trail starts at the beginning rather than at the first admin
       // action, so an order's whole life is readable.
-      await this.log(tx, created.id, 'status', null, statusOf(created.status), 'website', 'Order placed');
+      await this.log(
+        tx, created.id, 'status', null, statusOf(created.status), 'website',
+        takesAdvance ? `Order placed — waiting for ৳${advance} bKash advance` : 'Order placed',
+      );
       if (stock_state !== 'none') {
         await this.log(tx, created.id, 'stock', 'none', stock_state, 'website', STOCK_NOTE[stock_state] ?? null);
       }
@@ -265,13 +347,15 @@ export class OrdersService {
     order: any,
     nextStatus: string,
     actor = 'admin',
+    movementOverride?: 'ADJUSTMENT',
   ): Promise<StockState> {
     const from = stockStateOf(order?.stock_state);
-    const to = targetStockState(nextStatus, order?.return_restock);
+    const to = targetStockState(nextStatus, order?.return_restock, from);
     if (from === to) return from;
 
     const delta = stockDelta(from, to);
-    const movement = movementTypeFor(from, to);
+    const natural = movementTypeFor(from, to);
+    const movement = natural ? movementOverride ?? natural : null;
     const items: any[] = Array.isArray(order?.items) ? order.items : [];
     const quantities = quantitiesByVariant(items);
 
@@ -353,7 +437,9 @@ export class OrdersService {
       for (const item of items) {
         const qty = Number(item?.quantity) || 1;
         const key = `${item?.slug}|${String(item?.size ?? '')}|${String(item?.color ?? '')}`;
-        const prodCost = variantMap.get(key);
+        // The cost recorded on the order wins; older orders fall back to today's.
+        const snap = Number(item?.production_price);
+        const prodCost = item?.production_price != null && Number.isFinite(snap) ? snap : variantMap.get(key);
         if (prodCost != null) {
           totalCost += prodCost * qty;
           itemsWithCost += qty;
@@ -427,6 +513,10 @@ export class OrdersService {
       );
     }
 
+    if (!canMoveStatus((order as any).status, next)) {
+      throw new BadRequestException(explainStatusMove((order as any).status, next));
+    }
+
     const reason = String(opts?.reason ?? opts?.notes ?? '').trim();
     if (REASON_REQUIRED_STATUSES.includes(next) && !reason) {
       throw new BadRequestException(
@@ -471,6 +561,48 @@ export class OrdersService {
           fulfillmentStatusOf((order as any).fulfillment_status), fulfilment, actor,
           'Followed the order status',
         );
+      }
+      return updated;
+    });
+  }
+
+  /**
+   * Correct an order marked Delivered by mistake: back to Shipped.
+   *
+   * The only way backwards out of Delivered. Needs a reason, refuses an order
+   * that already has a return or refund (those have their own flow), and puts
+   * the stock back to reserved with an ADJUSTMENT ledger row — the pair is
+   * still with the courier, not back on the shelf for sale. Payment already
+   * recorded is left alone.
+   */
+  async undoDelivery(id: string, dto: any) {
+    const order = await this.prisma.order.findUnique({ where: { id } as any });
+    if (!order) throw new NotFoundException(`Order ${id} not found`);
+    if (statusOf((order as any).status) !== 'delivered') {
+      throw new BadRequestException('Only a Delivered order can have its delivery undone.');
+    }
+    const reason = String(dto?.reason ?? '').trim().slice(0, 300);
+    if (!reason) throw new BadRequestException('A reason is required to undo a delivery.');
+    if (returnStatusOf((order as any).return_status) !== 'none' || (Number((order as any).refund_amount) || 0) > 0) {
+      throw new BadRequestException('This order has a return or refund. Handle it in the Return & Refund section instead.');
+    }
+
+    const actor = String(dto?.changed_by ?? 'admin').slice(0, 80);
+    const fromFulfilment = fulfillmentStatusOf((order as any).fulfillment_status);
+
+    return this.prisma.$transaction(async (tx) => {
+      const beforeState = stockStateOf((order as any).stock_state);
+      const afterState = await this.syncOrderStock(tx, order, 'shipped', actor, 'ADJUSTMENT');
+      const updated = await tx.order.update({
+        where: { id } as any,
+        data: { status: 'shipped', fulfillment_status: 'shipped', delivered_at: null, stock_state: afterState } as any,
+      });
+      await this.log(tx, id, 'status', 'delivered', 'shipped', actor, `Undo delivery — ${reason}`);
+      if (afterState !== beforeState) {
+        await this.log(tx, id, 'stock', beforeState, afterState, actor, 'Delivery undone — stock held as reserved again');
+      }
+      if (fromFulfilment !== 'shipped') {
+        await this.log(tx, id, 'fulfillment_status', fromFulfilment, 'shipped', actor, 'Delivery undone');
       }
       return updated;
     });
@@ -810,7 +942,7 @@ export class OrdersService {
 
     for (const o of orders as any[]) {
       const from = stockStateOf(o.stock_state);
-      const to = targetStockState(o.status, o.return_restock);
+      const to = targetStockState(o.status, o.return_restock, from);
       if (from === to) continue;
 
       await this.prisma.$transaction(async (tx) => {

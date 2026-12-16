@@ -25,6 +25,17 @@ export class CampaignsController {
     return this.campaignsService.findAll();
   }
 
+  /** How many variants a draft campaign covers and which would sell at a loss. */
+  @Post('preview')
+  preview(@Body() dto: Partial<CreateCampaignDto>) {
+    return this.campaignsService.preview(dto as Record<string, any>);
+  }
+
+  @Get(':id/history')
+  history(@Param('id') id: string) {
+    return this.campaignsService.history(id);
+  }
+
   @Post()
   create(@Body() dto: CreateCampaignDto) {
     return this.campaignsService.create(dto);

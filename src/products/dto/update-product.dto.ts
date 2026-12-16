@@ -19,6 +19,12 @@ export class UpdateProductDto {
   @IsNumber()
   price?: number;
 
+  /** Production cost per pair; variants that follow the product take it. */
+  @IsOptional()
+  @IsNumber()
+  production_price?: number;
+
+  /** Ignored — discounts come from campaigns. */
   @IsOptional()
   @IsNumber()
   compare_at_price?: number;

@@ -95,6 +95,12 @@ export class OrdersController {
     return this.ordersService.cancelOrder(id, dto);
   }
 
+  /** Delivered by mistake → back to Shipped. Reason required. */
+  @Post(':id/undo-delivery')
+  undoDelivery(@Param('id') id: string, @Body() dto: any) {
+    return this.ordersService.undoDelivery(id, dto);
+  }
+
   @Post(':id/payment')
   recordPayment(@Param('id') id: string, @Body() dto: any) {
     return this.ordersService.recordPayment(id, dto);

@@ -2,11 +2,30 @@ import { Type } from 'class-transformer';
 import { IsArray, IsInt, IsNumber, IsOptional, IsString, Min, ValidateNested } from 'class-validator';
 
 export class CartItemDto {
+  @IsOptional()
   @IsString()
-  product_id!: string;
+  product_id?: string;
 
+  @IsOptional()
+  @IsString()
+  slug?: string;
+
+  @IsOptional()
+  @IsString()
+  variant_id?: string;
+
+  @IsOptional()
+  @IsString()
+  size?: string;
+
+  @IsOptional()
+  @IsString()
+  color?: string;
+
+  /** Ignored — the server prices every line itself. Accepted so old clients don't break. */
+  @IsOptional()
   @IsNumber()
-  price!: number;
+  price?: number;
 
   @IsInt()
   @Min(1)

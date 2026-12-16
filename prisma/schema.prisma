@@ -219,9 +219,15 @@ model Product {
   brand_id          String        @default("")
   category_id       String?
   category          Category?     @relation(fields: [category_id], references: [id], onDelete: Restrict)
+  /// Regular Price. Every variant that has not been given its own price
+  /// follows this one (see ProductVariant.price_override).
   price             Float?
+  /// Kept for old data only — discounts now come from campaigns.
   compare_at_price  Float?
+  /// Kept for old data only — discounts now come from campaigns.
   sale_price        Float?
+  /// Production cost per pair. Variants follow it unless overridden.
+  production_price  Float?
   status            ProductStatus @default(DRAFT)
   is_featured       Boolean       @default(false)
   is_published      Boolean       @default(false)
@@ -264,9 +270,16 @@ model ProductVariant {
   product      Product       @relation(fields: [product_id], references: [id], onDelete: Cascade)
   sku          String        @unique
   variant_name String
+  /// What this variant sells for. Equals the product's Regular Price unless
+  /// price_override is set — the product keeps it in step when it changes.
   price            Float
+  /// Kept for old data only — moved into a campaign; discounts come from campaigns.
   sale_price       Float?
   production_price Float?
+  /// true = this variant has its own price; false = follows the product.
+  price_override   Boolean @default(false)
+  /// true = this variant has its own production cost; false = follows the product.
+  cost_override    Boolean @default(false)
   /// Units spoken for by confirmed orders but still physically on the shelf.
   /// Sellable = stock_qty - reserved_qty.
   reserved_qty     Int     @default(0)
@@ -578,13 +591,29 @@ model Order {
   created_at      DateTime @default(now())
   updated_at      DateTime @updatedAt
 
-  history OrderStatusHistory[]
+  // ── Order tracking & advance payment (added; nothing above changed) ───────
+  /// What the customer types on the Track Order page, e.g. "RZ-7K3QX9AB".
+  /// Random rather than sequential so one customer cannot walk through other
+  /// people's orders by counting. Nullable only so the column could be added
+  /// to existing rows; every order is given one on boot.
+  tracking_code    String?   @unique
+  /// How this order was taken, frozen at checkout: "cod" or "partial".
+  /// Changing the shop's payment setting later never changes an old order.
+  payment_mode     String    @default("cod")
+  /// The bKash advance a partial order must pay before it is approved.
+  advance_amount   Float     @default(0)
+  /// After this, an unpaid partial order is cancelled automatically.
+  payment_deadline DateTime?
+
+  history  OrderStatusHistory[]
+  payments OrderPayment[]
 
   @@index([status])
   @@index([order_number])
   @@index([payment_status])
   @@index([customer_phone])
   @@index([is_archived])
+  @@index([status, payment_deadline])
 }
 
 /// Append-only audit trail for one order.
@@ -609,6 +638,58 @@ model OrderStatusHistory {
   created_at DateTime @default(now())
 
   @@index([order_id, created_at])
+}
+
+/// One bKash payment a customer submitted for an order.
+///
+/// Rows are never deleted — a rejected submission stays as evidence. Approving
+/// adds the amount to Order.amount_paid, so every money report keeps reading
+/// one field and stays unchanged.
+model OrderPayment {
+  id       String @id @default(cuid())
+  order_id String
+  order    Order  @relation(fields: [order_id], references: [id], onDelete: Cascade)
+
+  method        String  @default("bkash")
+  amount        Float
+  sender_number String
+  /// As typed, upper-cased, spaces removed.
+  trx_id        String
+  /// Same value while the submission is live (verifying or approved), cleared
+  /// when it is rejected. Unique, so one real bKash payment can never be
+  /// claimed against two orders, while a typo that was rejected can be fixed.
+  trx_key       String? @unique
+
+  /// "verifying", "approved" or "rejected".
+  status        String    @default("verifying")
+  /// What was actually credited when approved — can differ from `amount`.
+  approved_amount Float?
+  reject_reason String?
+  reviewed_by   String?
+  reviewed_at   DateTime?
+  created_at    DateTime  @default(now())
+
+  @@index([order_id])
+  @@index([status, created_at])
+  @@index([trx_id])
+}
+
+/// Every change to a regular price, production cost or campaign — never edited.
+model PriceHistory {
+  id          String   @id @default(cuid())
+  product_id  String?
+  variant_id  String?
+  campaign_id String?
+  /// "price", "production_price", "price_override", "cost_override", "campaign"
+  field       String
+  from_value  String?
+  to_value    String?
+  note        String?
+  changed_by  String   @default("admin")
+  created_at  DateTime @default(now())
+
+  @@index([product_id, created_at])
+  @@index([campaign_id, created_at])
 }
 
 model Setting {
@@ -661,6 +742,16 @@ model Campaign {
   start_date            DateTime?
   end_date              DateTime?
   is_active             Boolean   @default(true)
+  /// Who gets it: "all", "categories", "products" or "variants".
+  scope                 String    @default("products")
+  category_ids          String[]  @default([])
+  variant_ids           String[]  @default([])
+  /// For a fixed promotional price that differs per variant: { variantId: price }.
+  fixed_prices          Json?
+  /// Where it applies: "online" (website) and/or "shop" (POS).
+  channels              String[]  @default(["online"])
+  /// Saved even though some variants sell below production cost.
+  allow_loss            Boolean   @default(false)
   image_url             String?
   headline              String?
   body                  String?

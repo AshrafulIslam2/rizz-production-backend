@@ -1,4 +1,4 @@
-import { IsArray, IsBoolean, IsDateString, IsInt, IsNumber, IsOptional, IsString } from 'class-validator';
+import { IsArray, IsBoolean, IsDateString, IsIn, IsInt, IsNumber, IsObject, IsOptional, IsString } from 'class-validator';
 
 export class CreateCampaignDto {
   @IsString()
@@ -16,7 +16,7 @@ export class CreateCampaignDto {
   @IsBoolean()
   requires_code?: boolean;
 
-  /** PERCENT | FIXED | BOGO | null (no price discount — e.g. free-shipping/gift-only campaign) */
+  /** PERCENT | FIXED | PRICE (fixed promotional price) | BOGO | null (free-shipping/gift only) */
   @IsOptional()
   @IsString()
   discount_type?: string;
@@ -73,4 +73,35 @@ export class CreateCampaignDto {
   @IsOptional()
   @IsString()
   body?: string;
+
+  /** all | categories | products | variants */
+  @IsOptional()
+  @IsIn(['all', 'categories', 'products', 'variants'])
+  scope?: string;
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  category_ids?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  variant_ids?: string[];
+
+  /** Promotional price per variant: { variantId: price } */
+  @IsOptional()
+  @IsObject()
+  fixed_prices?: Record<string, number>;
+
+  /** online (website) and/or shop (POS) */
+  @IsOptional()
+  @IsArray()
+  @IsIn(['online', 'shop'], { each: true })
+  channels?: string[];
+
+  /** Save even though some variants sell below production cost. */
+  @IsOptional()
+  @IsBoolean()
+  allow_loss?: boolean;
 }

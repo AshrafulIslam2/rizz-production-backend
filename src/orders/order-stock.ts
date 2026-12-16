@@ -47,7 +47,7 @@ export type RestockChoice = 'sellable' | 'damaged';
  * does. Deducting on dispatch would show stock the shop does not have and hide
  * stock it does.
  */
-export function targetStockState(status: unknown, restock?: unknown): StockState {
+export function targetStockState(status: unknown, restock?: unknown, current?: unknown): StockState {
   const s: OrderStatus = statusOf(status);
   switch (s) {
     // A placed order holds its goods from the moment the customer submits it.
@@ -59,6 +59,7 @@ export function targetStockState(status: unknown, restock?: unknown): StockState
     // marking it fake releases the hold again.
     case 'pending':
     case 'verification_required':
+    case 'awaiting_payment':
     case 'confirmed':
     case 'processing':
     case 'shipped':
@@ -73,13 +74,20 @@ export function targetStockState(status: unknown, restock?: unknown): StockState
       // an honest write-off, so "damaged" keeps the stock deducted.
       return restock === 'damaged' ? 'deducted' : 'none';
 
+    case 'refunded':
+      // Money went back; that says nothing about the goods. A pair the
+      // customer kept (refund without return) has left the building and stays
+      // deducted. Goods only come back through a received return, which has
+      // already moved the order to `none` by the time it is refunded.
+      // Anything not yet delivered is simply released.
+      return stockStateOf(current) === 'deducted' ? 'deducted' : 'none';
+
     // Dead. Nothing is held, so nothing is lost.
     case 'cancelled':
     case 'fake':
     case 'duplicate':
     case 'failed':
     case 'test':
-    case 'refunded':
     default:
       return 'none';
   }

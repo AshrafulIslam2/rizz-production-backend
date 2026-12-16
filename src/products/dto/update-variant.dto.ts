@@ -18,9 +18,20 @@ export class UpdateVariantDto {
   @IsNumber()
   price?: number;
 
+  /** Ignored — discounts come from campaigns. */
   @IsOptional()
   @IsNumber()
   sale_price?: number;
+
+  /** true = drop this variant's own price and follow the product again. */
+  @IsOptional()
+  @IsBoolean()
+  follow_product_price?: boolean;
+
+  /** true = drop this variant's own production cost and follow the product again. */
+  @IsOptional()
+  @IsBoolean()
+  follow_product_cost?: boolean;
 
   @IsOptional()
   @IsNumber()

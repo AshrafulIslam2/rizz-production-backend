@@ -32,12 +32,18 @@ import { UpdateVariantDto } from './dto/update-variant.dto';
 import { UpdateFaqDto } from './dto/update-faq.dto';
 import { UpdateMediaDto } from './dto/update-media.dto';
 import { ProductsService } from './products.service';
+import { PricingService } from '../pricing/pricing.service';
+import { Channel } from '../pricing/pricing';
+
+/** Which campaigns' prices to show: the website's, or the shop (POS)'s. */
+const channelOf = (raw?: string): Channel => (raw === 'shop' ? 'shop' : 'online');
 
 @Controller('products')
 export class ProductsController {
   constructor(
     private readonly productsService: ProductsService,
     private readonly cloudinaryService: CloudinaryService,
+    private readonly pricing: PricingService,
   ) {}
 
   /**
@@ -46,16 +52,20 @@ export class ProductsController {
    */
   @Public()
   @Get()
-  async findAll(@Req() req: unknown, @Query('visibility') visibility?: string) {
-    if (isAdminRequest(req)) return this.productsService.findAll(visibility);
+  async findAll(@Req() req: unknown, @Query('visibility') visibility?: string, @Query('channel') channel?: string) {
+    // Each variant carries regular_price, offer_price and offer_campaign —
+    // the live campaign price for this channel. Admin may ask for the shop's.
+    if (isAdminRequest(req)) {
+      return this.pricing.decorate(await this.productsService.findAll(visibility), channelOf(channel));
+    }
     const products = await this.productsService.findAll('public');
-    return products.map(stripInternalFields);
+    return (await this.pricing.decorate(products, 'online')).map(stripInternalFields);
   }
 
   @Public()
   @Get('by-slug/:slug')
   async findPublicBySlug(@Req() req: unknown, @Param('slug') slug: string) {
-    const product = await this.productsService.findPublicBySlug(slug);
+    const product = await this.pricing.decorateOne(await this.productsService.findPublicBySlug(slug), 'online');
     return isAdminRequest(req) ? product : stripInternalFields(product);
   }
 
@@ -70,8 +80,14 @@ export class ProductsController {
   }
 
   @Get(':productId')
-  findOne(@Param('productId') productId: string) {
-    return this.productsService.findOne(productId);
+  async findOne(@Param('productId') productId: string, @Query('channel') channel?: string) {
+    return this.pricing.decorateOne(await this.productsService.findOne(productId), channelOf(channel));
+  }
+
+  /** Every Regular / Production Price change on this product and its variants. */
+  @Get(':productId/price-history')
+  priceHistory(@Param('productId') productId: string) {
+    return this.productsService.priceHistory(productId);
   }
 
   @Post()
@@ -101,8 +117,11 @@ export class ProductsController {
   }
 
   @Get(':productId/variants')
-  findVariants(@Param('productId') productId: string) {
-    return this.productsService.findVariants(productId);
+  async findVariants(@Param('productId') productId: string, @Query('channel') channel?: string) {
+    const product = await this.productsService.findOne(productId);
+    const variants = await this.productsService.findVariants(productId);
+    const [decorated] = await this.pricing.decorate([{ ...product, variants }], channelOf(channel));
+    return decorated.variants;
   }
 
   @Patch(':productId/variants/:variantId')
@@ -246,9 +265,11 @@ export class ProductsController {
 function stripInternalFields<T>(product: T): T {
   const p = product as Record<string, unknown>;
   const out: Record<string, unknown> = { ...p };
+  // Production cost is for the shop only, never the public.
+  delete out.production_price;
   if (Array.isArray(p.variants)) {
     out.variants = p.variants.map((v) => {
-      const { production_price: _omit, ...rest } = v as Record<string, unknown>;
+      const { production_price: _omit, cost_override: _c, ...rest } = v as Record<string, unknown>;
       return rest;
     });
   }

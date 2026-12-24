@@ -5,13 +5,9 @@ import { StatsService } from './stats.service';
 export class StatsController {
   constructor(private readonly statsService: StatsService) {}
 
+  /** ?from=YYYY-MM-DD&to=YYYY-MM-DD (Dhaka days) &channel=all|online|shop */
   @Get()
-  getStats(
-    @Query('from') from?: string,
-    @Query('to') to?: string,
-  ) {
-    const fromDate = from ? new Date(from) : undefined;
-    const toDate = to ? new Date(to) : undefined;
-    return this.statsService.getStats(fromDate, toDate);
+  getStats(@Query('from') from?: string, @Query('to') to?: string, @Query('channel') channel?: string) {
+    return this.statsService.getStats(from, to, channel);
   }
 }

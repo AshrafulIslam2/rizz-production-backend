@@ -692,6 +692,85 @@ model PriceHistory {
   @@index([campaign_id, created_at])
 }
 
+// ── Wholesale invoices (separate from online orders and POS; never touches stock) ──
+
+model WholesaleClient {
+  id            String   @id @default(cuid())
+  name          String
+  business_name String?
+  phone         String   @unique
+  address       String?
+  note          String?
+  created_at    DateTime @default(now())
+  updated_at    DateTime @updatedAt
+  invoices      WholesaleInvoice[]
+}
+
+/// Lines are a snapshot (name, code, colour, image, price) — editing the
+/// product later never changes an old invoice. Payment status is never
+/// stored by hand: it is worked out from the payments.
+model WholesaleInvoice {
+  id              String   @id @default(cuid())
+  invoice_number  String   @unique
+  client_id       String
+  client          WholesaleClient @relation(fields: [client_id], references: [id])
+  /// Client details as printed on this invoice.
+  client_name     String
+  business_name   String?
+  client_phone    String
+  client_address  String?
+  invoice_date    DateTime
+  items           Json
+  subtotal        Float
+  discount        Float    @default(0)
+  delivery_charge Float    @default(0)
+  grand_total     Float
+  note            String?
+  /// "active" or "cancelled"
+  status          String   @default("active")
+  cancel_reason   String?
+  cancelled_at    DateTime?
+  created_at      DateTime @default(now())
+  updated_at      DateTime @updatedAt
+  payments        WholesalePayment[]
+  history         WholesaleInvoiceHistory[]
+
+  @@index([client_id])
+  @@index([invoice_date])
+}
+
+/// Never deleted. A payment entered by mistake is voided, with a reason.
+model WholesalePayment {
+  id          String   @id @default(cuid())
+  invoice_id  String
+  invoice     WholesaleInvoice @relation(fields: [invoice_id], references: [id])
+  amount      Float
+  /// cash, bank, bkash, nagad, other
+  method      String   @default("cash")
+  reference   String?
+  note        String?
+  paid_at     DateTime
+  voided_at   DateTime?
+  void_reason String?
+  created_at  DateTime @default(now())
+
+  @@index([invoice_id])
+  @@index([paid_at])
+}
+
+model WholesaleInvoiceHistory {
+  id         String   @id @default(cuid())
+  invoice_id String
+  invoice    WholesaleInvoice @relation(fields: [invoice_id], references: [id])
+  /// created, edited, payment, payment_voided, cancelled
+  action     String
+  summary    String
+  changed_by String   @default("admin")
+  created_at DateTime @default(now())
+
+  @@index([invoice_id, created_at])
+}
+
 model Setting {
   key        String   @id
   value      Json
@@ -818,6 +897,24 @@ model Supplier {
   created_at      DateTime        @default(now())
   updated_at      DateTime        @updatedAt
   purchase_orders PurchaseOrder[]
+  payments        SupplierPayment[]
+}
+
+/// Money paid to a supplier. Balance = value of pairs received and kept − payments.
+model SupplierPayment {
+  id                String   @id @default(cuid())
+  supplier_id       String
+  supplier          Supplier @relation(fields: [supplier_id], references: [id])
+  /// Optional: which PO this payment was for.
+  purchase_order_id String?
+  amount            Float
+  /// "cash", "bank", "bkash", "nagad", "other"
+  method            String   @default("cash")
+  note              String?
+  paid_at           DateTime @default(now())
+  created_at        DateTime @default(now())
+
+  @@index([supplier_id, paid_at])
 }
 
 model PurchaseOrder {
@@ -825,11 +922,15 @@ model PurchaseOrder {
   po_number   String    @unique
   supplier_id String?
   supplier    Supplier? @relation(fields: [supplier_id], references: [id])
+  /// "pending", "partial", "received" or "cancelled" — derived from the lines.
   status      String    @default("pending")
+  /// One line per variant: qty, cost, received_qty, returned_qty (see po-rules.ts).
   items       Json
   total_cost  Float
   note        String?
   received_at DateTime?
+  cancel_reason String?
+  cancelled_at  DateTime?
   created_at  DateTime  @default(now())
   updated_at  DateTime  @updatedAt
 
@@ -889,8 +990,12 @@ model CrmCustomer {
   phone        String   @unique
   email        String?
   address      String?
+  /// Not used any more — totals are worked out live from orders and POS sales.
   total_spend  Float    @default(0)
+  /// Not used any more — totals are worked out live from orders and POS sales.
   total_orders Int      @default(0)
+  /// Staff note about this customer.
+  notes        String?
   created_at   DateTime @default(now())
   updated_at   DateTime @updatedAt
 

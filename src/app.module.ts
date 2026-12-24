@@ -32,6 +32,7 @@ import { CrmCustomersModule } from './crm-customers/crm-customers.module';
 import { VariantOptionsModule } from './variant-options/variant-options.module';
 import { CostingModule } from './costing/costing.module';
 import { OrderPaymentsModule } from './order-payments/order-payments.module';
+import { WholesaleModule } from './wholesale/wholesale.module';
 
 @Module({
   imports: [
@@ -64,6 +65,7 @@ import { OrderPaymentsModule } from './order-payments/order-payments.module';
     VariantOptionsModule,
     CostingModule,
     OrderPaymentsModule,
+    WholesaleModule,
   ],
   controllers: [AppController],
   providers: [

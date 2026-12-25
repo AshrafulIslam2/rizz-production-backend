@@ -1,6 +1,7 @@
 import {
   CanActivate,
   ExecutionContext,
+  ForbiddenException,
   Injectable,
   Logger,
   UnauthorizedException,
@@ -12,6 +13,9 @@ import { IS_PUBLIC_KEY } from './public.decorator';
 /** Header the admin panel's server-side proxy sends. Browsers never see the key. */
 export const ADMIN_KEY_HEADER = 'x-admin-key';
 
+/** Areas open to staff logins (Expense Management). Everything else is for the owner login only. */
+const STAFF_PATHS = /^\/api\/(expenses|uploads)(\/|\?|$)/;
+
 /** Shortest key we accept. A short key is treated as missing so it can't be brute-forced. */
 const MIN_KEY_LENGTH = 32;
 
@@ -21,6 +25,12 @@ const MIN_KEY_LENGTH = 32;
  */
 export function isAdminRequest(req: unknown): boolean {
   return (req as { isAdmin?: boolean } | undefined)?.isAdmin === true;
+}
+
+/** The admin panel's server says who is signed in; "staff:<id>" is an Expense Management login. */
+function isStaff(req: { headers?: Record<string, string | string[] | undefined> }): boolean {
+  const raw = req.headers?.['x-admin-user'];
+  return /^staff(:|%3a)/i.test(String(Array.isArray(raw) ? raw[0] : raw ?? ''));
 }
 
 /**
@@ -41,6 +51,9 @@ export class AdminKeyGuard implements CanActivate {
     const req = context.switchToHttp().getRequest();
     const isAdmin = this.hasValidKey(req);
     req.isAdmin = isAdmin;
+    if (isAdmin && isStaff(req) && !STAFF_PATHS.test(String(req.originalUrl ?? req.url ?? ''))) {
+      throw new ForbiddenException('This login can only open Expense Management.');
+    }
 
     const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC_KEY, [
       context.getHandler(),

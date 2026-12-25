@@ -33,6 +33,7 @@ import { VariantOptionsModule } from './variant-options/variant-options.module';
 import { CostingModule } from './costing/costing.module';
 import { OrderPaymentsModule } from './order-payments/order-payments.module';
 import { WholesaleModule } from './wholesale/wholesale.module';
+import { ExpensesModule } from './expenses/expenses.module';
 
 @Module({
   imports: [
@@ -66,6 +67,7 @@ import { WholesaleModule } from './wholesale/wholesale.module';
     CostingModule,
     OrderPaymentsModule,
     WholesaleModule,
+    ExpensesModule,
   ],
   controllers: [AppController],
   providers: [

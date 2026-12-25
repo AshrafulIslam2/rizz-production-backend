@@ -894,10 +894,17 @@ model Supplier {
   email           String?
   address         String?
   note            String?
+  /// Used by Expense Management; suppliers of finished goods and raw materials share one list.
+  company_name        String?
+  material_categories String[]    @default([])
+  active              Boolean     @default(true)
   created_at      DateTime        @default(now())
   updated_at      DateTime        @updatedAt
   purchase_orders PurchaseOrder[]
   payments        SupplierPayment[]
+  expenses        Expense[]
+  expense_payments ExpensePayment[]
+  materials       Material[]
 }
 
 /// Money paid to a supplier. Balance = value of pairs received and kept − payments.
@@ -1135,4 +1142,506 @@ model ProductCosting {
 
   @@index([product_id])
   @@index([updated_at])
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Expense & purchase management (factory + showroom).
+//
+// Separate from online orders, the POS, stock and the finished-goods purchase
+// orders. Nothing here is ever deleted: a wrong entry is voided with a reason
+// and stays on record. Business days are kept as "YYYY-MM-DD" text (Bangladesh
+// day), so an entry made late at night can never slip into another day or month.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Running numbers: EXP, PUR, PAY, EMP … raised inside the same transaction.
+model ExpenseCounter {
+  key   String @id
+  value Int    @default(0)
+}
+
+model ExpenseLocation {
+  id         String   @id @default(cuid())
+  name       String   @unique
+  /// factory, showroom, other
+  type       String   @default("other")
+  address    String?
+  active     Boolean  @default(true)
+  sort       Int      @default(0)
+  created_at DateTime @default(now())
+}
+
+model ExpensePaymentMethod {
+  id             String   @id @default(cuid())
+  /// cash, bkash, nagad, rocket, bank, cheque, other — or one added by the admin
+  code           String   @unique
+  name           String
+  /// Filled in on every new payment by this method; can be changed on the payment.
+  default_charge Float    @default(0)
+  active         Boolean  @default(true)
+  sort           Int      @default(0)
+  created_at     DateTime @default(now())
+  updated_at     DateTime @updatedAt
+}
+
+/// Where the money left from: Factory Cash, a bKash number, a bank account …
+model ExpenseAccount {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  /// The payment method that normally uses this account.
+  method_code String?
+  number      String?
+  note        String?
+  active      Boolean  @default(true)
+  sort        Int      @default(0)
+  created_at  DateTime @default(now())
+}
+
+/// Lists the admin can extend: color, thickness, size, unit, department …
+model ExpenseOption {
+  id         String   @id @default(cuid())
+  list       String
+  value      String
+  meta       Json?
+  active     Boolean  @default(true)
+  sort       Int      @default(0)
+  created_at DateTime @default(now())
+
+  @@unique([list, value])
+  @@index([list, sort])
+}
+
+model ExpenseCategory {
+  id         String            @id @default(cuid())
+  /// Set for the built-in ones (water_bill, machine_rent …)
+  key        String?           @unique
+  name       String
+  /// factory, showroom, general, charges — decides the report heading
+  group      String
+  parent_id  String?
+  parent     ExpenseCategory?  @relation("ExpenseSubcategory", fields: [parent_id], references: [id], onDelete: Restrict)
+  children   ExpenseCategory[] @relation("ExpenseSubcategory")
+  /// What the entry form asks for: month, machine, duration, description, items, slip
+  fields     String[]          @default([])
+  active     Boolean           @default(true)
+  sort       Int               @default(0)
+  created_at DateTime          @default(now())
+  updated_at DateTime          @updatedAt
+
+  @@index([group, sort])
+}
+
+/// Two levels: a group ("Leather & Lining") and the types under it ("Leather").
+model MaterialCategory {
+  id           String             @id @default(cuid())
+  key          String?            @unique
+  name         String
+  parent_id    String?
+  parent       MaterialCategory?  @relation("MaterialType", fields: [parent_id], references: [id], onDelete: Restrict)
+  children     MaterialCategory[] @relation("MaterialType")
+  /// Units offered for this type, the first one is the default.
+  units        String[]           @default([])
+  /// What one dozen of it means: 12 "pair" or 12 "piece"
+  count_base   String             @default("piece")
+  /// Extra fields: color, thickness, size, brand, leather_type, type, striker_number, buckle_type, last_number
+  attributes   String[]           @default([])
+  /// Quantity can be typed size by size (soles, shoe lasts)
+  size_wise    Boolean            @default(false)
+  code_prefix  String             @default("MAT")
+  active       Boolean            @default(true)
+  sort         Int                @default(0)
+  created_at   DateTime           @default(now())
+  updated_at   DateTime           @updatedAt
+  materials    Material[]
+
+  @@index([parent_id, sort])
+}
+
+/// One material, saved once and reused on every purchase.
+model Material {
+  id                  String           @id @default(cuid())
+  code                String           @unique
+  name                String
+  category_id         String
+  category            MaterialCategory @relation(fields: [category_id], references: [id], onDelete: Restrict)
+  image               String?
+  colors              String[]         @default([])
+  thicknesses         String[]         @default([])
+  sizes               String[]         @default([])
+  unit                String
+  brand               String?
+  /// Striker number, buckle type, leather type … whatever its category asks for
+  attributes          Json?
+  default_supplier_id String?
+  default_supplier    Supplier?        @relation(fields: [default_supplier_id], references: [id], onDelete: Restrict)
+  /// Copied from the latest purchase line; the full history is the lines themselves.
+  last_price          Float?
+  last_unit           String?
+  last_purchase_on    String?
+  note                String?
+  active              Boolean          @default(true)
+  created_by          String           @default("admin")
+  created_at          DateTime         @default(now())
+  updated_at          DateTime         @updatedAt
+  lines               ExpenseLine[]
+
+  @@index([category_id])
+  @@index([name])
+}
+
+/// One thing that costs money: a bill, a material purchase, a machine, a transport
+/// receipt, one employee's salary for one month, an Eid bonus, or an opening due.
+/// What has been paid is never typed here — it is worked out from the settlements.
+model Expense {
+  id               String              @id @default(cuid())
+  /// EXP-, PUR-, MCH-, TRN-, SAL-, BON-, OPN- and a running number
+  expense_no       String              @unique
+  /// expense, purchase, machine, transport, salary, bonus, opening
+  kind             String
+  /// Line of the accounts: raw_material, factory_operating, showroom_operating, salary,
+  /// bonus, machine_purchase, machine_rent, transport, charges, other, opening
+  head             String
+  /// Rows the system writes itself ("SAL:<employee>:2026-12") can exist only once.
+  auto_key         String?             @unique
+  /// One press of Save is one entry, even if the button is pressed twice.
+  client_key       String?             @unique
+  name             String
+  date             String
+  /// The month a bill, rent or salary is for: "2026-12"
+  month            String?
+  category_id      String?
+  category_name    String?
+  subcategory_id   String?
+  subcategory_name String?
+  location_id      String?
+  location_name    String?
+  location_type    String              @default("other")
+  supplier_id      String?
+  supplier         Supplier?           @relation(fields: [supplier_id], references: [id], onDelete: Restrict)
+  employee_id      String?
+  employee         Employee?           @relation(fields: [employee_id], references: [id], onDelete: Restrict)
+  /// Supplier or employee name as it was, or a payee typed by hand
+  party_name       String?
+  machine_id       String?
+  machine          Machine?            @relation(fields: [machine_id], references: [id], onDelete: Restrict)
+  bill_no          String?
+  description      String?
+  note             String?
+  subtotal         Float               @default(0)
+  discount         Float               @default(0)
+  extra_charges    Float               @default(0)
+  total            Float
+  settled          Float               @default(0)
+  due              Float               @default(0)
+  /// due, partial, paid
+  pay_status       String              @default("due")
+  /// Details of the kind: transport costs, salary working, bonus type …
+  meta             Json?
+  /// Purchases carried by a transport entry
+  link_ids         String[]            @default([])
+  /// approved or pending. A pending entry is in no total until someone approves it.
+  approval         String              @default("approved")
+  approved_by      String?
+  approved_at      DateTime?
+  /// active or void
+  status           String              @default("active")
+  void_reason      String?
+  voided_by        String?
+  voided_at        DateTime?
+  created_by       String              @default("admin")
+  updated_by       String?
+  created_at       DateTime            @default(now())
+  updated_at       DateTime            @updatedAt
+  lines            ExpenseLine[]
+  settlements      ExpenseSettlement[]
+
+  @@index([date])
+  @@index([kind, date])
+  @@index([month])
+  @@index([supplier_id, date])
+  @@index([employee_id, date])
+  @@index([category_id])
+  @@index([machine_id])
+  @@index([status, pay_status])
+}
+
+/// Items of an entry. Name, code, image and price are copies, so changing the
+/// material later never changes an old purchase.
+model ExpenseLine {
+  id          String    @id @default(cuid())
+  expense_id  String
+  expense     Expense   @relation(fields: [expense_id], references: [id], onDelete: Cascade)
+  sort        Int       @default(0)
+  material_id String?
+  material    Material? @relation(fields: [material_id], references: [id], onDelete: Restrict)
+  name        String
+  code        String?
+  image       String?
+  group_name  String?
+  type_key    String?
+  type_name   String?
+  color       String?
+  thickness   String?
+  size        String?
+  /// {"39": 10, "40": 12} in pairs or pieces, when bought size by size
+  size_qty    Json?
+  attributes  Json?
+  qty         Float
+  unit        String
+  /// The same quantity in the smallest unit (5 dozen soles = 60 pairs)
+  base_qty    Float
+  base_unit   String
+  unit_price  Float
+  total       Float
+  note        String?
+
+  @@index([expense_id])
+  @@index([material_id])
+}
+
+/// Money that left an account. Two methods on one bill are two payments.
+/// The charge is on top of `amount` and never lowers what is owed.
+model ExpensePayment {
+  id             String              @id @default(cuid())
+  payment_no     String              @unique
+  client_key     String?             @unique
+  /// Payments made together (several methods, or one bulk salary run)
+  batch_id       String?
+  /// expense, supplier, supplier_advance, salary, bonus, advance
+  purpose        String
+  supplier_id    String?
+  supplier       Supplier?           @relation(fields: [supplier_id], references: [id], onDelete: Restrict)
+  employee_id    String?
+  employee       Employee?           @relation(fields: [employee_id], references: [id], onDelete: Restrict)
+  party_name     String?
+  date           String
+  method_code    String
+  method_name    String
+  account_id     String?
+  account_name   String?
+  amount         Float
+  charge         Float               @default(0)
+  charge_name    String?
+  charge_note    String?
+  reference      String?
+  note           String?
+  /// Salary payments: the month it is for, and which week
+  salary_month   String?
+  week_no        Int?
+  /// Employee advances: why, and how much to take back each month
+  reason         String?
+  monthly_adjust Float?
+  /// Balance brought in when the system was started — no cash moved
+  opening        Boolean             @default(false)
+  approval       String              @default("approved")
+  status         String              @default("active")
+  void_reason    String?
+  voided_by      String?
+  voided_at      DateTime?
+  created_by     String              @default("admin")
+  updated_by     String?
+  created_at     DateTime            @default(now())
+  updated_at     DateTime            @updatedAt
+  settlements    ExpenseSettlement[]
+
+  @@index([date])
+  @@index([supplier_id, date])
+  @@index([employee_id, date])
+  @@index([batch_id])
+  @@index([account_id, date])
+}
+
+/// How much of a payment covers which entry. What is left over on a supplier or
+/// employee payment is an advance; using that advance later adds a row here and
+/// moves no cash.
+model ExpenseSettlement {
+  id          String         @id @default(cuid())
+  payment_id  String
+  payment     ExpensePayment @relation(fields: [payment_id], references: [id], onDelete: Restrict)
+  expense_id  String
+  expense     Expense        @relation(fields: [expense_id], references: [id], onDelete: Restrict)
+  amount      Float
+  /// The payment day, or the day the advance was adjusted
+  date        String
+  /// payment = settled when the money was paid, advance = adjusted from an advance
+  kind        String         @default("payment")
+  voided_at   DateTime?
+  void_reason String?
+  created_by  String         @default("admin")
+  created_at  DateTime       @default(now())
+
+  @@index([payment_id])
+  @@index([expense_id])
+  @@index([date])
+}
+
+/// Receipts and slips. Kept in the database, not on a public image host, so only
+/// someone signed in to the admin panel can open them and a backup includes them.
+model ExpenseAttachment {
+  id          String    @id @default(cuid())
+  /// draft (uploaded, entry not saved yet), expense, payment, employee, overtime, machine
+  entity      String    @default("draft")
+  entity_id   String?
+  /// receipt or photo
+  kind        String    @default("receipt")
+  filename    String
+  mime        String
+  size        Int
+  data        Bytes
+  uploaded_by String    @default("admin")
+  created_at  DateTime  @default(now())
+  /// Replaced or taken off the entry; the file itself is kept
+  removed_at  DateTime?
+  removed_by  String?
+
+  @@index([entity, entity_id])
+}
+
+model ExpenseHistory {
+  id         String   @id @default(cuid())
+  /// expense, payment, material, supplier, employee, overtime, machine, settings, staff
+  entity     String
+  entity_id  String
+  action     String
+  summary    String
+  /// The entry as it was before an edit
+  before     Json?
+  by         String   @default("admin")
+  created_at DateTime @default(now())
+
+  @@index([entity, entity_id, created_at])
+}
+
+model Employee {
+  id            String           @id @default(cuid())
+  emp_no        String           @unique
+  name          String
+  photo_id      String?
+  phone         String?
+  address       String?
+  designation   String?
+  department    String?
+  location_id   String?
+  location_name String?
+  location_type String           @default("factory")
+  joining_date  String?
+  /// First month ("2026-12") the system works out a salary for
+  payroll_start String
+  /// weekly (part of the monthly salary is paid each week) or monthly
+  salary_type   String           @default("weekly")
+  weekly_amount Float            @default(0)
+  ot_eligible   Boolean          @default(false)
+  /// Own rate per hour; empty = monthly salary ÷ days ÷ hours from Settings
+  ot_rate       Float?
+  /// active or inactive
+  status        String           @default("active")
+  resigned_on   String?
+  note          String?
+  /// Same person in Factory Cost Settings, when imported from there
+  costing_id    String?          @unique
+  created_by    String           @default("admin")
+  updated_by    String?
+  created_at    DateTime         @default(now())
+  updated_at    DateTime         @updatedAt
+  revisions     SalaryRevision[]
+  overtime      OvertimeEntry[]
+  expenses      Expense[]
+  payments      ExpensePayment[]
+
+  @@index([status])
+}
+
+model SalaryRevision {
+  id             String   @id @default(cuid())
+  employee_id    String
+  employee       Employee @relation(fields: [employee_id], references: [id], onDelete: Restrict)
+  monthly_salary Float
+  effective_from String
+  note           String?
+  created_by     String   @default("admin")
+  created_at     DateTime @default(now())
+
+  @@unique([employee_id, effective_from])
+}
+
+model OvertimeEntry {
+  id             String    @id @default(cuid())
+  client_key     String?   @unique
+  employee_id    String
+  employee       Employee  @relation(fields: [employee_id], references: [id], onDelete: Restrict)
+  date           String
+  month          String
+  hours          Float
+  monthly_salary Float
+  /// Not rounded, so 20 hours come out exact
+  hourly_rate    Float
+  multiplier     Float     @default(1)
+  amount         Float
+  /// pending, approved, rejected. Only approved hours are added to the salary.
+  approval       String    @default("pending")
+  approved_by    String?
+  approved_at    DateTime?
+  note           String?
+  status         String    @default("active")
+  void_reason    String?
+  voided_by      String?
+  voided_at      DateTime?
+  created_by     String    @default("admin")
+  created_at     DateTime  @default(now())
+  updated_at     DateTime  @updatedAt
+
+  @@index([employee_id, month])
+  @@index([date])
+}
+
+model Machine {
+  id                String    @id @default(cuid())
+  code              String    @unique
+  name              String
+  image             String?
+  brand             String?
+  model             String?
+  serial            String?
+  /// owned or rented
+  ownership         String    @default("owned")
+  quantity          Int       @default(1)
+  location_id       String?
+  location_name     String?
+  location_type     String    @default("factory")
+  supplier_id       String?
+  owner_name        String?
+  /// The purchase entry it came from
+  purchase_id       String?   @unique
+  purchase_date     String?
+  purchase_price    Float     @default(0)
+  installation_cost Float     @default(0)
+  transport_cost    Float     @default(0)
+  total_cost        Float     @default(0)
+  warranty          String?
+  warranty_until    String?
+  rent_start        String?
+  rent_end          String?
+  rent_amount       Float?
+  /// active, inactive, sold, returned, void
+  status            String    @default("active")
+  note              String?
+  created_by        String    @default("admin")
+  created_at        DateTime  @default(now())
+  updated_at        DateTime  @updatedAt
+  expenses          Expense[]
+
+  @@index([ownership, status])
+}
+
+/// Extra logins for the Expense Management area only. The owner login is not here.
+model ExpenseStaff {
+  id            String    @id @default(cuid())
+  name          String
+  email         String    @unique
+  password_hash String
+  /// view, add, edit, approve, pay, payroll, settings
+  permissions   String[]  @default([])
+  active        Boolean   @default(true)
+  last_login_at DateTime?
+  created_at    DateTime  @default(now())
+  updated_at    DateTime  @updatedAt
 }

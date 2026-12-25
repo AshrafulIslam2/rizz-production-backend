@@ -23,10 +23,16 @@ export class SuppliersService {
   /** A supplier with purchase orders or payments is part of the books — keep it. */
   async remove(id: string) {
     await this.findOne(id);
-    const [pos, payments] = await Promise.all([
+    const db = this.prisma as any;
+    const [pos, payments, expenses, materials] = await Promise.all([
       this.prisma.purchaseOrder.count({ where: { supplier_id: id } }),
-      (this.prisma as any).supplierPayment.count({ where: { supplier_id: id } }),
+      db.supplierPayment.count({ where: { supplier_id: id } }),
+      db.expense.count({ where: { supplier_id: id } }),
+      db.material.count({ where: { default_supplier_id: id } }),
     ]);
+    if (expenses || materials) {
+      throw new BadRequestException('This supplier is used in Expense Management, so it can\'t be deleted. Make it inactive there instead.');
+    }
     if (pos || payments) {
       throw new BadRequestException(`This supplier has ${pos} purchase order(s) and ${payments} payment(s), so it can't be deleted.`);
     }

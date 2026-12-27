@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { type Actor, can, mustHave } from './expense-access';
+import { type Actor, aboutPeople, can, mustHave } from './expense-access';
 import { ExpenseCore, s } from './expense-core.service';
 import { FILE_FIELDS } from './payments.service';
 
@@ -53,12 +53,12 @@ export class FilesService {
   /** Salary slips and employee papers are only for people who may see salaries. */
   private async owner(actor: Actor, entity: string, id: string) {
     const db = this.core.db;
-    const row = entity === 'expense' ? await db.expense.findUnique({ where: { id }, select: { id: true, employee_id: true } })
-      : entity === 'payment' ? await db.expensePayment.findUnique({ where: { id }, select: { id: true, employee_id: true } })
+    const row = entity === 'expense' ? await db.expense.findUnique({ where: { id }, select: { id: true, employee_id: true, head: true } })
+      : entity === 'payment' ? await db.expensePayment.findUnique({ where: { id }, select: { id: true, employee_id: true, purpose: true } })
         : entity === 'machine' ? await db.machine.findUnique({ where: { id }, select: { id: true } })
           : await db.employee.findUnique({ where: { id }, select: { id: true } });
     if (!row) throw new NotFoundException('That entry was not found.');
-    if (entity === 'employee' || row.employee_id) mustHave(actor, 'payroll');
+    if (entity === 'employee' || aboutPeople(row)) mustHave(actor, 'payroll');
   }
 
   async open(actor: Actor, id: string) {

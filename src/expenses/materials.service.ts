@@ -113,22 +113,24 @@ export class MaterialsService {
   }
 
   async create(actor: Actor, dto: any) {
-    const id = await this.core.write(async (tx) => {
-      const { data, category, code } = await this.clean(tx, dto);
-      if (code) {
-        const clash = await tx.material.findUnique({ where: { code } });
-        if (clash) throw new BadRequestException(`Code ${code} is already used by ${clash.name}.`);
-      }
-      if (dto?.confirm_duplicate !== true && !code) {
-        const twin = await tx.material.findFirst({ where: { category_id: data.category_id, name: { equals: data.name, mode: 'insensitive' } } });
-        if (twin) throw duplicate(`${twin.name} is already on the list as ${twin.code}.`, [{ id: twin.id, no: twin.code, type: 'material', name: twin.name }]);
-      }
-      const m = await tx.material.create({ data: { ...data, code: code || (await this.freeCode(tx, category.code_prefix)), created_by: actor.name } });
-      await this.remember(tx, data);
-      await this.core.log(tx, 'material', m.id, 'created', `${m.code} — ${m.name}`, actor.name);
-      return m.id as string;
-    });
-    return this.one(id);
+    const m = await this.core.write((tx) => this.createTx(tx, actor, dto));
+    return this.one(m.id);
+  }
+
+  async createTx(tx: any, actor: Actor, dto: any): Promise<{ id: string; code: string; name: string; category_id: string }> {
+    const { data, category, code } = await this.clean(tx, dto);
+    if (code) {
+      const clash = await tx.material.findUnique({ where: { code } });
+      if (clash) throw new BadRequestException(`Code ${code} is already used by ${clash.name}.`);
+    }
+    if (dto?.confirm_duplicate !== true && !code) {
+      const twin = await tx.material.findFirst({ where: { category_id: data.category_id, name: { equals: data.name, mode: 'insensitive' } } });
+      if (twin) throw duplicate(`${twin.name} is already on the list as ${twin.code}.`, [{ id: twin.id, no: twin.code, type: 'material', name: twin.name }]);
+    }
+    const m = await tx.material.create({ data: { ...data, code: code || (await this.freeCode(tx, category.code_prefix)), created_by: actor.name } });
+    await this.remember(tx, data);
+    await this.core.log(tx, 'material', m.id, 'created', `${m.code} — ${m.name}`, actor.name);
+    return { id: m.id, code: m.code, name: m.name, category_id: m.category_id };
   }
 
   async update(actor: Actor, id: string, dto: any) {

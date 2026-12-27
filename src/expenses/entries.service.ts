@@ -1,5 +1,5 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
-import { type Actor, can, mustHave } from './expense-access';
+import { type Actor, NOT_PEOPLE, aboutPeople, can, mustHave } from './expense-access';
 import { ExpenseCore, changes, dayValue, duplicate, money, monthValue, s, strings } from './expense-core.service';
 import {
   CENT, type CleanLine, HEAD_LABEL, KIND_PREFIX, cleanLine, dayLabel, dhakaToday, docTotals, headFor, landedShares,
@@ -181,50 +181,55 @@ export class EntriesService {
   // ── Saving ────────────────────────────────────────────────────────────────
 
   async create(actor: Actor, dto: any) {
+    const { id } = await this.core.write((tx) => this.createTx(tx, actor, dto));
+    return this.one(actor, id);
+  }
+
+  /** Saves a new entry inside the caller's transaction. */
+  async createTx(tx: any, actor: Actor, dto: any): Promise<{ id: string; expense_no: string }> {
     mustHave(actor, 'add');
     const kind = String(dto?.kind ?? 'expense');
     const key = s(dto?.client_key, 80);
-    const id = await this.core.write(async (tx) => {
-      // The same press of Save arriving twice gives the same entry back.
-      if (key) {
-        const done = await tx.expense.findUnique({ where: { client_key: key }, select: { id: true } });
-        if (done) return done.id as string;
-      }
-      const { data, lines, machine } = await this.build(tx, kind, dto);
-      if (dto?.confirm_duplicate !== true) await this.checkRepeat(tx, kind, data);
-      const rows = await this.payments.rows(tx, dto?.payments);
-      const paid = round2(rows.reduce((t, r) => t + r.amount, 0));
-      if (paid > data.total + CENT) throw new BadRequestException(`Paid (${tk(paid)}) is more than the total (${tk(data.total)}).`);
-      if (kind === 'purchase' && !data.supplier_id && paid < data.total - CENT) {
-        throw new BadRequestException(`${tk(data.total - paid)} stays due — choose the supplier it is due to.`);
-      }
-      const approved = can(actor, 'approve');
-      const e = await tx.expense.create({
-        data: {
-          ...data, kind, client_key: key, due: data.total, expense_no: await this.core.nextNo(tx, KIND_PREFIX[kind]),
-          approval: approved ? 'approved' : 'pending', ...(approved ? { approved_by: actor.name, approved_at: new Date() } : {}),
-          created_by: actor.name,
-          ...(lines ? { lines: { create: lines.map((l, sort) => ({ ...this.lineData(l), sort })) } } : {}),
-        },
-      });
-      if (machine) {
-        const m = await tx.machine.create({ data: { ...machine, code: await this.machineCode(tx, dto?.machine_code), purchase_id: e.id, created_by: actor.name } });
-        await tx.expense.update({ where: { id: e.id }, data: { machine_id: m.id, meta: { ...data.meta, machine: m.name, machine_code: m.code } } });
-        await this.core.log(tx, 'machine', m.id, 'created', `Bought ${dayLabel(data.date)} — ${e.expense_no}, ${tk(data.total)}`, actor.name);
-      }
-      await this.core.linkFiles(tx, dto?.attachment_ids, 'expense', e.id);
-      await this.core.log(tx, 'expense', e.id, 'created', `${tk(data.total)} — ${data.name}${approved ? '' : ' (waiting for approval)'}`, actor.name);
-      if (rows.length) {
-        await this.payments.post(tx, actor, {
-          rows, date: dayValue(dto?.payment_date ?? data.date, 'Payment date', { required: true })!, purpose: 'expense',
-          targets: [{ id: e.id, amount: data.total }], supplier: data.supplier_id ? { id: data.supplier_id, name: data.party_name } : null,
-          party_name: data.party_name ?? data.name, approval: approved ? 'approved' : 'pending', client_key: key, confirm_duplicate: true,
-        });
-      }
-      if (lines && approved) await this.refreshPrices(tx, lines.map((l) => l.material_id));
-      return e.id as string;
+    // The same press of Save arriving twice gives the same entry back.
+    if (key) {
+      const done = await tx.expense.findUnique({ where: { client_key: key }, select: { id: true, expense_no: true } });
+      if (done) return done;
+    }
+    const { data, lines, machine } = await this.build(tx, kind, dto);
+    if (aboutPeople(data)) mustHave(actor, 'payroll');
+    if (dto?.confirm_duplicate !== true) await this.checkRepeat(tx, kind, data);
+    const rows = await this.payments.rows(tx, dto?.payments);
+    const paid = round2(rows.reduce((t, r) => t + r.amount, 0));
+    if (paid > data.total + CENT) throw new BadRequestException(`Paid (${tk(paid)}) is more than the total (${tk(data.total)}).`);
+    if (kind === 'purchase' && !data.supplier_id && paid < data.total - CENT) {
+      throw new BadRequestException(`${tk(data.total - paid)} stays due — choose the supplier it is due to.`);
+    }
+    const approved = can(actor, 'approve');
+    const e = await tx.expense.create({
+      data: {
+        ...data, kind, client_key: key, due: data.total, expense_no: await this.core.nextNo(tx, KIND_PREFIX[kind]),
+        approval: approved ? 'approved' : 'pending', ...(approved ? { approved_by: actor.name, approved_at: new Date() } : {}),
+        created_by: actor.name,
+        ...(lines ? { lines: { create: lines.map((l, sort) => ({ ...this.lineData(l), sort })) } } : {}),
+      },
     });
-    return this.one(actor, id);
+    if (machine) {
+      const m = await tx.machine.create({ data: { ...machine, code: await this.machineCode(tx, dto?.machine_code), purchase_id: e.id, created_by: actor.name } });
+      await tx.expense.update({ where: { id: e.id }, data: { machine_id: m.id, meta: { ...data.meta, machine: m.name, machine_code: m.code } } });
+      await this.core.log(tx, 'machine', m.id, 'created', `Bought ${dayLabel(data.date)} — ${e.expense_no}, ${tk(data.total)}`, actor.name);
+    }
+    await this.core.linkFiles(tx, dto?.attachment_ids, 'expense', e.id);
+    await this.core.log(tx, 'expense', e.id, 'created', `${tk(data.total)} — ${data.name}${approved ? '' : ' (waiting for approval)'}`, actor.name);
+    if (rows.length) {
+      const people = data.head === 'salary' || data.head === 'bonus';
+      await this.payments.post(tx, actor, {
+        rows, date: dayValue(dto?.payment_date ?? data.date, 'Payment date', { required: true })!, purpose: people ? data.head : 'expense', salary_month: data.head === 'salary' ? data.month : null,
+        targets: [{ id: e.id, amount: data.total }], supplier: data.supplier_id ? { id: data.supplier_id, name: data.party_name } : null,
+        party_name: data.party_name ?? data.name, approval: approved ? 'approved' : 'pending', client_key: key, confirm_duplicate: true,
+      });
+    }
+    if (lines && approved) await this.refreshPrices(tx, lines.map((l) => l.material_id));
+    return { id: e.id, expense_no: e.expense_no };
   }
 
   private lineData(l: CleanLine) {
@@ -261,9 +266,12 @@ export class EntriesService {
       const e = await tx.expense.findFirst({ where: { ...live, ...where }, orderBy: { created_at: 'desc' } });
       if (e) throw duplicate(say(e), [{ id: e.id, no: e.expense_no, type: 'entry', date: e.date, name: e.name, amount: e.total }]);
     };
+    // An old salary or bonus is one per person, the other monthly bills are one per place.
+    const person = d.head === 'salary' || d.head === 'bonus';
+    const whose = person ? { party_name: { equals: d.party_name ?? '', mode: 'insensitive' } } : {};
     if (kind === 'expense' && d.month) {
-      await found({ month: d.month, category_id: d.category_id, subcategory_id: d.subcategory_id, location_id: d.location_id, machine_id: d.machine_id },
-        (e) => `${d.category_name} for ${monthLabel(d.month, true)} (${d.location_name}) is already entered: ${e.expense_no}, ${tk(e.total)}.`);
+      await found({ month: d.month, category_id: d.category_id, subcategory_id: d.subcategory_id, location_id: d.location_id, machine_id: d.machine_id, ...whose },
+        (e) => `${d.category_name}${person ? ` of ${d.party_name}` : ''} for ${monthLabel(d.month, true)} (${d.location_name}) is already entered: ${e.expense_no}, ${tk(e.total)}.`);
     }
     if (d.bill_no) {
       const party = d.supplier_id ? { supplier_id: d.supplier_id } : d.party_name ? { party_name: { equals: d.party_name, mode: 'insensitive' } } : null;
@@ -272,7 +280,7 @@ export class EntriesService {
           (e) => `Bill ${d.bill_no} from ${d.party_name} is already entered: ${e.expense_no}, ${tk(e.total)}, ${dayLabel(e.date)}.`);
       }
     }
-    await found({ date: d.date, total: d.total, name: d.name, location_id: d.location_id, supplier_id: d.supplier_id },
+    await found({ date: d.date, total: d.total, name: d.name, location_id: d.location_id, supplier_id: d.supplier_id, ...whose },
       (e) => `The same entry is already there: ${e.expense_no} — ${e.name}, ${tk(e.total)}, ${dayLabel(e.date)}.`);
   }
 
@@ -284,10 +292,12 @@ export class EntriesService {
       if (!EDITABLE.includes(e.kind)) throw new BadRequestException('This entry is worked out by the system. Change it from Salary or Eid Bonus.');
       if (e.status === 'void') throw new BadRequestException('A cancelled entry cannot be edited.');
       if (e.approval === 'approved' && !can(actor, 'approve')) throw new ForbiddenException('This entry is already approved. Ask someone who can approve to change it.');
+      if (aboutPeople(e)) mustHave(actor, 'payroll');
       if (dto?.updated_at && new Date(dto.updated_at).getTime() !== e.updated_at.getTime()) {
         throw new BadRequestException('Someone changed this entry while you had it open. Reload the page and try again.');
       }
       const { data, lines, machine } = await this.build(tx, e.kind, dto);
+      if (aboutPeople(data)) mustHave(actor, 'payroll');
       if (dto?.confirm_duplicate !== true) await this.checkRepeat(tx, e.kind, data, id);
       if (data.total < e.settled - CENT) throw new BadRequestException(`${tk(e.settled)} is already paid on this entry — the total cannot go below that.`);
       if ((data.supplier_id ?? null) !== (e.supplier_id ?? null) && e.settlements.length) {
@@ -346,43 +356,45 @@ export class EntriesService {
    * `void` (it was never paid, or it came back).
    */
   async cancel(actor: Actor, id: string, dto: any) {
+    await this.core.write((tx) => this.cancelTx(tx, actor, id, dto));
+    return this.one(actor, id);
+  }
+
+  async cancelTx(tx: any, actor: Actor, id: string, dto: any): Promise<void> {
     const why = s(dto?.reason, 300);
     if (!why) throw new BadRequestException('Write the reason for cancelling.');
-    await this.core.write(async (tx) => {
-      const e = await tx.expense.findUnique({ where: { id }, include: { lines: true, settlements: { where: { voided_at: null }, include: { payment: { include: { settlements: { where: { voided_at: null } } } } } } } });
-      if (!e) throw new NotFoundException('Entry not found.');
-      if (e.status === 'void') throw new BadRequestException(`${e.expense_no} is already cancelled.`);
-      if (!(e.approval === 'pending' && can(actor, 'edit'))) mustHave(actor, 'approve');
-      if (e.kind === 'salary') throw new BadRequestException('A salary month is worked out by the system. Change the joining date, last working day or salary of the employee instead.');
-      if (e.kind === 'bonus' || e.employee_id) mustHave(actor, 'payroll');
+    const e = await tx.expense.findUnique({ where: { id }, include: { lines: true, settlements: { where: { voided_at: null }, include: { payment: { include: { settlements: { where: { voided_at: null } } } } } } } });
+    if (!e) throw new NotFoundException('Entry not found.');
+    if (e.status === 'void') throw new BadRequestException(`${e.expense_no} is already cancelled.`);
+    if (!(e.approval === 'pending' && can(actor, 'edit'))) mustHave(actor, 'approve');
+    if (e.kind === 'salary') throw new BadRequestException('A salary month is worked out by the system. Change the joining date, last working day or salary of the employee instead.');
+    if (aboutPeople(e)) mustHave(actor, 'payroll');
 
-      if (e.settlements.length) {
-        const mode = dto?.payments;
-        const keepable = !!(e.supplier_id || e.employee_id);
-        if (mode === 'keep' && !keepable) throw new BadRequestException('This entry has no supplier or employee to keep the money with. Cancel the payments too.');
-        if (mode !== 'keep' && mode !== 'void') throw new BadRequestException(`${tk(e.settled)} is paid on this entry. Choose what happens to that money.`);
-        for (const st of e.settlements) {
-          if (mode === 'keep' || st.kind === 'advance') {
-            await tx.expenseSettlement.update({ where: { id: st.id }, data: { voided_at: new Date(), void_reason: `Entry cancelled: ${why}` } });
-            await this.core.log(tx, 'payment', st.payment_id, 'released', `${tk(st.amount)} released from ${e.expense_no} (cancelled) — kept as advance`, actor.name);
-          } else {
-            if (st.payment.status === 'void') continue;
-            if (st.payment.settlements.some((x: any) => x.expense_id !== id)) {
-              throw new BadRequestException(`${st.payment.payment_no} also paid other entries. Keep the money as advance, or cancel that payment on its own first.`);
-            }
-            await this.payments.cancelTx(tx, actor, st.payment_id, `Entry ${e.expense_no} cancelled: ${why}`);
+    if (e.settlements.length) {
+      const mode = dto?.payments;
+      const keepable = !!(e.supplier_id || e.employee_id);
+      if (mode === 'keep' && !keepable) throw new BadRequestException('This entry has no supplier or employee to keep the money with. Cancel the payments too.');
+      if (mode !== 'keep' && mode !== 'void') throw new BadRequestException(`${tk(e.settled)} is paid on this entry. Choose what happens to that money.`);
+      for (const st of e.settlements) {
+        if (mode === 'keep' || st.kind === 'advance') {
+          await tx.expenseSettlement.update({ where: { id: st.id }, data: { voided_at: new Date(), void_reason: `Entry cancelled: ${why}` } });
+          await this.core.log(tx, 'payment', st.payment_id, 'released', `${tk(st.amount)} released from ${e.expense_no} (cancelled) — kept as advance`, actor.name);
+        } else {
+          if (st.payment.status === 'void') continue;
+          if (st.payment.settlements.some((x: any) => x.expense_id !== id)) {
+            throw new BadRequestException(`${st.payment.payment_no} also paid other entries. Keep the money as advance, or cancel that payment on its own first.`);
           }
+          await this.payments.cancelTx(tx, actor, st.payment_id, `Entry ${e.expense_no} cancelled: ${why}`);
         }
       }
-      // A cancelled bonus or opening due frees its place, so the right one can be entered again.
-      const free = ['bonus', 'opening'].includes(e.kind) && e.auto_key ? { auto_key: `${e.auto_key}#${e.id}` } : {};
-      await tx.expense.update({ where: { id }, data: { status: 'void', void_reason: why, voided_by: actor.name, voided_at: new Date(), ...free } });
-      await this.core.recalc(tx, id);
-      if (e.kind === 'machine' && e.machine_id) await tx.machine.update({ where: { id: e.machine_id }, data: { status: 'void' } });
-      if (e.kind === 'purchase') await this.refreshPrices(tx, e.lines.map((l: any) => l.material_id));
-      await this.core.log(tx, 'expense', id, 'cancelled', `${tk(e.total)} cancelled — ${why}`, actor.name);
-    });
-    return this.one(actor, id);
+    }
+    // A cancelled bonus or opening due frees its place, so the right one can be entered again.
+    const free = ['bonus', 'opening'].includes(e.kind) && e.auto_key ? { auto_key: `${e.auto_key}#${e.id}` } : {};
+    await tx.expense.update({ where: { id }, data: { status: 'void', void_reason: why, voided_by: actor.name, voided_at: new Date(), ...free } });
+    await this.core.recalc(tx, id);
+    if (e.kind === 'machine' && e.machine_id) await tx.machine.update({ where: { id: e.machine_id }, data: { status: 'void' } });
+    if (e.kind === 'purchase') await this.refreshPrices(tx, e.lines.map((l: any) => l.material_id));
+    await this.core.log(tx, 'expense', id, 'cancelled', `${tk(e.total)} cancelled — ${why}`, actor.name);
   }
 
   // ── Reading ───────────────────────────────────────────────────────────────
@@ -399,7 +411,7 @@ export class EntriesService {
       },
     });
     if (!e) throw new NotFoundException('Entry not found.');
-    if (['salary', 'bonus'].includes(e.kind) || (e.kind === 'opening' && e.employee_id)) mustHave(actor, 'payroll');
+    if (aboutPeople(e)) mustHave(actor, 'payroll');
     const payIds = [...new Set(e.settlements.map((x: any) => x.payment_id))];
     const [files, history, purchases, carriers] = await Promise.all([
       db.expenseAttachment.findMany({ where: { removed_at: null, OR: [{ entity: 'expense', entity_id: id }, { entity: 'payment', entity_id: { in: payIds } }] }, select: FILE_FIELDS, orderBy: { created_at: 'asc' } }),
@@ -480,7 +492,7 @@ export class EntriesService {
   async list(actor: Actor, q: any) {
     const where = await this.where(q);
     // Salaries are shown only to people who may see them.
-    if (!can(actor, 'payroll')) where.AND.push({ employee_id: null });
+    if (!can(actor, 'payroll')) where.AND.push(NOT_PEOPLE.entries);
     if (!q.kind && !q.head && q.with_opening !== 'true') where.AND.push({ kind: { not: 'opening' } });
     const per = Math.min(200, Math.max(10, Number(q.per) || 30));
     const page = Math.max(1, Number(q.page) || 1);

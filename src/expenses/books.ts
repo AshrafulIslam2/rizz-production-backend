@@ -182,8 +182,8 @@ export class Books {
     const previousSettledCash = sum(paidNow.filter((e) => e.doc && old(e.doc)), (e) => e.amount);
     const currentDue = sum(inside, (d) => this.dueOn(d, to));
 
-    const salary = inside.filter((d) => d.kind === 'salary');
-    const bonus = inside.filter((d) => d.kind === 'bonus');
+    const salary = inside.filter((d) => d.head === 'salary');
+    const bonus = inside.filter((d) => d.head === 'bonus');
     const adjusted = sum(this.docs.flatMap((d) => d.settlements.filter((s) => s.kind === 'advance' && d.employee_id && s.date >= from && s.date <= to)), (s) => s.amount);
     const supplierAdjusted = sum(this.docs.flatMap((d) => d.settlements.filter((s) => s.kind === 'advance' && d.supplier_id && s.date >= from && s.date <= to)), (s) => s.amount);
     const heads = Books.byHead(incurred);

@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { Books, type Doc, type Line, type Pay } from './books';
-import { type Actor, can, mustHave } from './expense-access';
+import { type Actor, NOT_PEOPLE, can, mustHave } from './expense-access';
 import { ExpenseCore, monthValue } from './expense-core.service';
 import {
   CENT, HEADS, HEAD_LABEL, type Range, addMonths, dayLabel, dhakaToday, inRange, monthEnd, monthLabel, monthOf, monthStart, monthsBetween, presetRange, round2, sum,
@@ -29,14 +29,14 @@ export class ReportsService {
    */
   private async books(actor: Actor, from: string | null): Promise<Books> {
     const db = this.core.db;
-    const people = can(actor, 'payroll') ? {} : { employee_id: null };
-    const live = { status: 'active', approval: 'approved', ...people };
-    const docWhere: any = { ...live, ...(from ? { OR: [{ date: { gte: from } }, { due: { gt: 0 } }, { settlements: { some: { voided_at: null, date: { gte: from } } } }] } : {}) };
+    const all = can(actor, 'payroll');
+    const live = { status: 'active', approval: 'approved' };
+    const docWhere: any = { ...live, ...(all ? {} : NOT_PEOPLE.entries), ...(from ? { OR: [{ date: { gte: from } }, { due: { gt: 0 } }, { settlements: { some: { voided_at: null, date: { gte: from } } } }] } : {}) };
     const settlements = { where: { voided_at: null }, orderBy: [{ date: 'asc' }, { created_at: 'asc' }] };
     const [docs, pays] = await Promise.all([
       db.expense.findMany({ where: docWhere, include: { lines: { orderBy: { sort: 'asc' } }, settlements }, orderBy: [{ date: 'asc' }, { created_at: 'asc' }] }),
       db.expensePayment.findMany({
-        where: { ...live, ...(from ? { OR: [{ date: { gte: from } }, { settlements: { some: { voided_at: null, expense: docWhere } } }] } : {}) },
+        where: { ...live, ...(all ? {} : NOT_PEOPLE.payments), ...(from ? { OR: [{ date: { gte: from } }, { settlements: { some: { voided_at: null, expense: docWhere } } }] } : {}) },
         include: { settlements, employee: { select: { location_type: true, location_id: true } } }, orderBy: [{ date: 'asc' }, { created_at: 'asc' }],
       }),
     ]);
@@ -67,9 +67,9 @@ export class ReportsService {
     const yearStart = `${month.slice(0, 4)}-01-01`;
     const from = monthStart(firstTrend) < yearStart ? monthStart(firstTrend) : yearStart;
     const people = can(actor, 'payroll');
-    const [books, pending, held, otPending] = await Promise.all([
-      this.books(actor, from),
-      db.expense.findMany({ where: { status: 'active', approval: 'pending' }, orderBy: { created_at: 'desc' }, take: 8, select: { id: true, expense_no: true, name: true, total: true, date: true, created_by: true } }),
+    const [books, spent, pending, held, otPending] = await Promise.all([
+      this.books(actor, from), this.spent(actor),
+      db.expense.findMany({ where: { status: 'active', approval: 'pending', ...(people ? {} : NOT_PEOPLE.entries) }, orderBy: { created_at: 'desc' }, take: 8, select: { id: true, expense_no: true, name: true, total: true, date: true, created_by: true } }),
       db.expensePayment.findMany({ where: { status: 'active', approval: 'approved', OR: [{ supplier_id: { not: null } }, ...(people ? [{ employee_id: { not: null } }] : [])] }, select: { employee_id: true, amount: true, status: true, settlements: { where: { voided_at: null }, select: { amount: true } } } }),
       people ? db.overtimeEntry.count({ where: { status: 'active', approval: 'pending' } }) : 0,
     ]);
@@ -96,7 +96,7 @@ export class ReportsService {
     const suppliers = new Map<string, { id: string; name: string; due: number }>();
     for (const d of books.docs) if (d.supplier_id && d.due > CENT) { const r = suppliers.get(d.supplier_id) ?? { id: d.supplier_id, name: d.party_name ?? '', due: 0 }; r.due = round2(r.due + d.due); suppliers.set(d.supplier_id, r); }
     return {
-      today, month, label: monthLabel(month, true), payroll_hidden: !people,
+      today, month, label: monthLabel(month, true), payroll_hidden: !people, spent,
       totals: { today: total(today, today), month: c.total_incurred, year: total(`${year}-01-01`, `${year}-12-31`), year_label: year, cash_today: Books.total(books.cash({ from: today, to: today })) },
       heads: HEADS.map((h) => ({ key: h.key, label: h.label, cls: h.cls, amount: c.heads[h.key] ?? 0 })),
       close: c, places, trend,
@@ -106,6 +106,16 @@ export class ReportsService {
       advance: { employees: sum(held.filter((p: any) => p.employee_id), (p: any) => leftOver(p)), suppliers: sum(held.filter((p: any) => !p.employee_id), (p: any) => leftOver(p)) },
       pending: { entries: pending, overtime: otPending },
     };
+  }
+
+  /** Every taka that has gone out since the first entry, and how much of it in each year: "cash out" of all time. */
+  private async spent(actor: Actor) {
+    const days = await this.core.db.expensePayment.groupBy({
+      by: ['date'], where: { status: 'active', approval: 'approved', opening: false, ...(can(actor, 'payroll') ? {} : NOT_PEOPLE.payments) }, _sum: { amount: true, charge: true }, orderBy: { date: 'asc' },
+    });
+    const years = new Map<string, number>();
+    for (const d of days) { const y = d.date.slice(0, 4); years.set(y, round2((years.get(y) ?? 0) + (d._sum.amount ?? 0) + (d._sum.charge ?? 0))); }
+    return { total: sum([...years.values()], (x) => x), since: days[0]?.date ?? null, years: [...years].map(([year, amount]) => ({ year, amount })) };
   }
 
   // ── Reports ───────────────────────────────────────────────────────────────
@@ -168,9 +178,9 @@ export class ReportsService {
     }
     let voided: Ctx['voided'] = { docs: [], pays: [] };
     if (type === 'cancelled') {
-      const w = { status: 'void', ...(people ? {} : { employee_id: null }), ...(range.from || range.to ? { date: { ...(range.from ? { gte: range.from } : {}), ...(range.to ? { lte: range.to } : {}) } } : {}) };
+      const w = { status: 'void', ...(range.from || range.to ? { date: { ...(range.from ? { gte: range.from } : {}), ...(range.to ? { lte: range.to } : {}) } } : {}) };
       const [docs, pays] = await Promise.all([
-        db.expense.findMany({ where: { ...w, NOT: { kind: 'salary' } }, orderBy: { voided_at: 'desc' } }), db.expensePayment.findMany({ where: w, orderBy: { voided_at: 'desc' } }),
+        db.expense.findMany({ where: { ...w, ...(people ? {} : NOT_PEOPLE.entries), NOT: { kind: 'salary' } }, orderBy: { voided_at: 'desc' } }), db.expensePayment.findMany({ where: { ...w, ...(people ? {} : NOT_PEOPLE.payments) }, orderBy: { voided_at: 'desc' } }),
       ]);
       voided = { docs, pays };
     }

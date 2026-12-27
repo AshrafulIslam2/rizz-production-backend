@@ -1,6 +1,6 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'crypto';
-import { type Actor, mustHave } from './expense-access';
+import { type Actor, NOT_PEOPLE, aboutPeople, can, mustHave } from './expense-access';
 import { ExpenseCore, changes, dayValue, duplicate, money, s, strings } from './expense-core.service';
 import { CENT, chargeName, dayLabel, dhakaToday, monthLabel, round2, splitPayments, tk, toNumber } from './expense-rules';
 
@@ -162,17 +162,17 @@ export class PaymentsService {
       const e = await this.core.entry(tx, expenseId);
       if (e.status === 'void') throw new BadRequestException('This entry is cancelled.');
       if (e.approval !== 'approved') throw new BadRequestException('Approve this entry first, then record the payment.');
-      if (e.employee_id) mustHave(actor, 'payroll');
+      if (aboutPeople(e)) mustHave(actor, 'payroll');
       const rows = await this.rows(tx, dto?.payments);
       if (!rows.length) throw new BadRequestException('Enter the amount paid.');
       await this.post(tx, actor, {
         rows, date: dayValue(dto?.date ?? dhakaToday(), 'Payment date', { required: true })!,
-        purpose: e.kind === 'salary' || e.kind === 'bonus' ? e.kind : 'expense',
+        purpose: e.head === 'salary' || e.head === 'bonus' ? e.head : 'expense',
         targets: [{ id: e.id, amount: e.due }],
         supplier: e.supplier_id ? { id: e.supplier_id, name: e.party_name } : null,
         employee: e.employee_id ? { id: e.employee_id, name: e.party_name } : null,
         party_name: e.party_name ?? e.name,
-        salary_month: e.kind === 'salary' ? e.month : null,
+        salary_month: e.head === 'salary' ? e.month : null,
         week_no: weekNo(dto?.week_no), note: s(dto?.note, 500),
         client_key: s(dto?.client_key, 80), confirm_duplicate: dto?.confirm_duplicate === true,
       });
@@ -299,7 +299,7 @@ export class PaymentsService {
       const st = await tx.expenseSettlement.findUnique({ where: { id: settlementId }, include: { expense: true, payment: true } });
       if (!st || st.voided_at) throw new NotFoundException('That adjustment was not found.');
       if (st.kind !== 'advance') throw new BadRequestException('This is a real payment. Cancel the payment instead.');
-      if (st.payment.employee_id) mustHave(actor, 'payroll');
+      if (aboutPeople(st.payment)) mustHave(actor, 'payroll');
       await tx.expenseSettlement.update({ where: { id: st.id }, data: { voided_at: new Date(), void_reason: why } });
       await this.core.log(tx, 'payment', st.payment_id, 'adjustment_undone', `${tk(st.amount)} taken back from ${st.expense.expense_no} — ${why}`, actor.name);
       await this.core.log(tx, 'expense', st.expense_id, 'adjustment_undone', `${tk(st.amount)} advance adjustment taken back — ${why}`, actor.name);
@@ -317,7 +317,7 @@ export class PaymentsService {
       if (!p) throw new NotFoundException('Payment not found.');
       if (p.status === 'void') throw new BadRequestException('This payment is cancelled.');
       if (p.opening) throw new BadRequestException('Change the opening balance on the employee instead.');
-      if (p.employee_id) mustHave(actor, 'payroll');
+      if (aboutPeople(p)) mustHave(actor, 'payroll');
       const [row] = await this.rows(tx, [{ ...p, ...dto, amount: p.amount, charge: dto?.charge ?? p.charge }]);
       const data: any = {
         date: dayValue(dto?.date ?? p.date, 'Payment date', { required: true }),
@@ -346,7 +346,7 @@ export class PaymentsService {
     const p = await tx.expensePayment.findUnique({ where: { id }, include: { settlements: { where: { voided_at: null } } } });
     if (!p) throw new NotFoundException('Payment not found.');
     if (p.status === 'void') throw new BadRequestException(`${p.payment_no} is already cancelled.`);
-    if (p.employee_id) mustHave(actor, 'payroll');
+    if (aboutPeople(p)) mustHave(actor, 'payroll');
     await tx.expensePayment.update({ where: { id }, data: { status: 'void', void_reason: why, voided_by: actor.name, voided_at: new Date() } });
     await tx.expenseSettlement.updateMany({ where: { payment_id: id, voided_at: null }, data: { voided_at: new Date(), void_reason: why } });
     await this.core.log(tx, 'payment', id, 'cancelled', `${tk(p.amount)}${p.charge ? ` + ${tk(p.charge)} charge` : ''} cancelled — ${why}`, actor.name);
@@ -366,7 +366,7 @@ export class PaymentsService {
       },
     });
     if (!p) throw new NotFoundException('Payment not found.');
-    if (p.employee_id) mustHave(actor, 'payroll');
+    if (aboutPeople(p)) mustHave(actor, 'payroll');
     const [files, history] = await Promise.all([
       this.core.db.expenseAttachment.findMany({ where: { entity: 'payment', entity_id: id, removed_at: null }, select: FILE_FIELDS, orderBy: { created_at: 'asc' } }),
       this.core.db.expenseHistory.findMany({ where: { entity: 'payment', entity_id: id }, orderBy: { created_at: 'desc' }, select: HISTORY_FIELDS }),
@@ -394,7 +394,7 @@ export class PaymentsService {
     if (q.account_id) where.account_id = String(q.account_id);
     if (q.purpose) where.purpose = String(q.purpose);
     if (q.status !== 'all') where.status = q.status === 'void' ? 'void' : 'active';
-    if (!(actor.owner || actor.perms.includes('payroll'))) where.AND.push({ employee_id: null });
+    if (!can(actor, 'payroll')) where.AND.push(NOT_PEOPLE.payments);
     const term = s(q.search, 80);
     if (term) {
       const has = { contains: term, mode: 'insensitive' };

@@ -1,9 +1,10 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Res, UploadedFiles, UseGuards, UseInterceptors } from '@nestjs/common';
-import { FilesInterceptor } from '@nestjs/platform-express';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, Res, UploadedFile, UploadedFiles, UseGuards, UseInterceptors } from '@nestjs/common';
+import { FileInterceptor, FilesInterceptor } from '@nestjs/platform-express';
 import type { Response } from 'express';
 import { EntriesService } from './entries.service';
 import { type Actor, CurrentActor, ExpenseAccessGuard, Need } from './expense-access';
 import { FilesService, MAX_FILE } from './files.service';
+import { ImportService } from './import.service';
 import { MaterialsService } from './materials.service';
 import { PartiesService } from './parties.service';
 import { PaymentsService } from './payments.service';
@@ -132,6 +133,22 @@ export class ExpensePayrollController {
   @Post('bonus') generate(@CurrentActor() a: Actor, @Body() dto: any) { return this.payroll.generateBonus(a, dto); }
   @Post('bonus/pay') payBonus(@CurrentActor() a: Actor, @Body() dto: any) { return this.payroll.payBonus(a, dto); }
   @Patch('bonus/:id') editBonus(@CurrentActor() a: Actor, @Param('id') id: string, @Body() dto: any) { return this.payroll.updateBonus(a, id, dto); }
+}
+
+/** Old months from Excel. The service lets only the owner login in. */
+@Controller('expenses/import')
+@UseGuards(ExpenseAccessGuard)
+@Need('settings')
+export class ExpenseImportController {
+  constructor(private readonly imports: ImportService) {}
+
+  @Get() list(@CurrentActor() a: Actor) { return this.imports.list(a); }
+  @Get('format') async format(@Res() res: Response) { send(res, await this.imports.template()); }
+  @Post('preview') @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_FILE } }))
+  preview(@CurrentActor() a: Actor, @UploadedFile() file: Express.Multer.File) { return this.imports.preview(a, file); }
+  @Post('run') @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_FILE } }))
+  run(@CurrentActor() a: Actor, @UploadedFile() file: Express.Multer.File, @Body() dto: any) { return this.imports.run(a, file, dto); }
+  @Post(':id/undo') undo(@CurrentActor() a: Actor, @Param('id') id: string, @Body() dto: any) { return this.imports.undo(a, id, dto); }
 }
 
 /** Dashboard, reports and slips. */

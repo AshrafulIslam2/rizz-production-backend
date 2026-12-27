@@ -114,20 +114,22 @@ export class PartiesService {
   }
 
   async createSupplier(actor: Actor, dto: any) {
-    const id = await this.core.write(async (tx) => {
-      const data = this.clean(dto);
-      if (dto?.confirm_duplicate !== true) {
-        const digits = (data.phone ?? '').replace(/\D/g, '').slice(-10);
-        const twin = (await tx.supplier.findMany({ select: { id: true, name: true, phone: true } }))
-          .find((x: any) => x.name.trim().toLowerCase() === data.name.toLowerCase() || (digits.length === 10 && String(x.phone ?? '').replace(/\D/g, '').endsWith(digits)));
-        if (twin) throw duplicate(`${twin.name}${twin.phone ? ` (${twin.phone})` : ''} is already on the list.`, [{ id: twin.id, type: 'supplier', name: twin.name }]);
-      }
-      const sup = await tx.supplier.create({ data });
-      await this.core.log(tx, 'supplier', sup.id, 'created', sup.name, actor.name);
-      await this.openingDue(tx, actor, sup, dto);
-      return sup.id as string;
-    });
-    return this.supplier(id);
+    const sup = await this.core.write((tx) => this.createSupplierTx(tx, actor, dto));
+    return this.supplier(sup.id);
+  }
+
+  async createSupplierTx(tx: any, actor: Actor, dto: any): Promise<{ id: string; name: string; phone: string | null }> {
+    const data = this.clean(dto);
+    if (dto?.confirm_duplicate !== true) {
+      const digits = (data.phone ?? '').replace(/\D/g, '').slice(-10);
+      const twin = (await tx.supplier.findMany({ select: { id: true, name: true, phone: true } }))
+        .find((x: any) => x.name.trim().toLowerCase() === data.name.toLowerCase() || (digits.length === 10 && String(x.phone ?? '').replace(/\D/g, '').endsWith(digits)));
+      if (twin) throw duplicate(`${twin.name}${twin.phone ? ` (${twin.phone})` : ''} is already on the list.`, [{ id: twin.id, type: 'supplier', name: twin.name }]);
+    }
+    const sup = await tx.supplier.create({ data });
+    await this.core.log(tx, 'supplier', sup.id, 'created', sup.name, actor.name);
+    await this.openingDue(tx, actor, sup, dto);
+    return { id: sup.id, name: sup.name, phone: sup.phone };
   }
 
   async updateSupplier(actor: Actor, id: string, dto: any) {

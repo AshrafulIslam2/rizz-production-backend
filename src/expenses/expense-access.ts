@@ -33,6 +33,17 @@ export function mustHave(a: Actor, p: Permission) {
   if (!can(a, p)) throw new ForbiddenException(`Your login is not allowed to ${LABEL[p]}.`);
 }
 
+/**
+ * Salaries, bonuses and employee advances are only for logins with the payroll
+ * right. NOT_PEOPLE leaves them out of a list, aboutPeople checks one row.
+ */
+export const NOT_PEOPLE = {
+  entries: { employee_id: null, head: { notIn: ['salary', 'bonus'] } },
+  payments: { employee_id: null, purpose: { notIn: ['salary', 'bonus', 'advance'] } },
+};
+export const aboutPeople = (r: { employee_id?: string | null; head?: string | null; purpose?: string | null }) =>
+  !!r.employee_id || ['salary', 'bonus'].includes(r.head ?? '') || ['salary', 'bonus', 'advance'].includes(r.purpose ?? '');
+
 @Injectable()
 export class ExpenseAccessGuard implements CanActivate {
   /** Staff rights are read from the database and kept for this many ms. */

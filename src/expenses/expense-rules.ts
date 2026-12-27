@@ -309,6 +309,9 @@ export const HEAD_CLASS: Record<string, string> = Object.fromEntries(HEADS.map((
 /** Which heading an ordinary bill belongs to. The place decides; the category only when the place is neither. */
 export function headFor(category: { key?: string | null; group: string }, locationType: string): string {
   if (category.key === 'machine_rent') return 'machine_rent';
+  // Salaries and bonuses from before this system, entered as plain expenses.
+  if (category.key === 'old_salary') return 'salary';
+  if (category.key === 'old_bonus') return 'bonus';
   if (category.group === 'charges') return 'charges';
   const place = locationType === 'factory' || locationType === 'showroom' ? locationType : category.group;
   return place === 'factory' ? 'factory_operating' : place === 'showroom' ? 'showroom_operating' : 'other';

@@ -176,26 +176,30 @@ export class SetupService implements OnModuleInit {
   // ── Categories ────────────────────────────────────────────────────────────
 
   saveCategory(actor: Actor, dto: any, id?: string) {
-    return this.save(actor, 'category', async (tx) => {
-      const old = id ? await tx.expenseCategory.findUnique({ where: { id } }) : null;
-      if (id && !old) throw new NotFoundException('Category not found.');
-      const parentId = old ? old.parent_id : dto?.parent_id ? String(dto.parent_id) : null;
-      const parent = parentId ? await tx.expenseCategory.findUnique({ where: { id: parentId } }) : null;
-      if (parentId && (!parent || parent.parent_id)) throw new BadRequestException('Choose the main category this belongs under.');
-      const name = s(dto?.name ?? old?.name, 100);
-      if (!name) throw new BadRequestException('Category name is required.');
-      const group = parent?.group ?? String(dto?.group ?? old?.group ?? '');
-      if (!GROUPS.includes(group)) throw new BadRequestException('Choose where the category belongs.');
-      if (old && old.group !== group && (await tx.expense.count({ where: { category_id: id } }))) throw new BadRequestException('This category already has entries, so it cannot move to another group.');
-      await this.unique(tx, 'expenseCategory', { name: { equals: name, mode: 'insensitive' }, group, parent_id: parentId }, id, `${name} is already there.`);
-      const data: any = {
-        name, group, parent_id: parentId, active: dto?.active !== undefined ? dto.active !== false : old?.active ?? true,
-        fields: dto?.fields !== undefined ? strings(dto.fields).filter((f) => CATEGORY_FIELDS.includes(f)) : old?.fields ?? (parent ? [] : ['name', 'description', 'payee', 'items']),
-      };
-      const row = id ? await tx.expenseCategory.update({ where: { id }, data }) : await tx.expenseCategory.create({ data: { ...data, sort: 100 } });
-      if (old && old.group !== group) await tx.expenseCategory.updateMany({ where: { parent_id: id }, data: { group } });
-      return { row, text: old ? changes(old, data, { name: 'Name', group: 'Group', fields: 'Form fields', active: `${old.name} active` }) : `Category ${parent ? `${parent.name} › ` : ''}${name} added` };
-    });
+    return this.core.write((tx) => this.saveCategoryTx(tx, actor, dto, id));
+  }
+
+  async saveCategoryTx(tx: any, actor: Actor, dto: any, id?: string): Promise<any> {
+    const old = id ? await tx.expenseCategory.findUnique({ where: { id } }) : null;
+    if (id && !old) throw new NotFoundException('Category not found.');
+    const parentId = old ? old.parent_id : dto?.parent_id ? String(dto.parent_id) : null;
+    const parent = parentId ? await tx.expenseCategory.findUnique({ where: { id: parentId } }) : null;
+    if (parentId && (!parent || parent.parent_id)) throw new BadRequestException('Choose the main category this belongs under.');
+    const name = s(dto?.name ?? old?.name, 100);
+    if (!name) throw new BadRequestException('Category name is required.');
+    const group = parent?.group ?? String(dto?.group ?? old?.group ?? '');
+    if (!GROUPS.includes(group)) throw new BadRequestException('Choose where the category belongs.');
+    if (old && old.group !== group && (await tx.expense.count({ where: { category_id: id } }))) throw new BadRequestException('This category already has entries, so it cannot move to another group.');
+    await this.unique(tx, 'expenseCategory', { name: { equals: name, mode: 'insensitive' }, group, parent_id: parentId }, id, `${name} is already there.`);
+    const data: any = {
+      name, group, parent_id: parentId, active: dto?.active !== undefined ? dto.active !== false : old?.active ?? true,
+      fields: dto?.fields !== undefined ? strings(dto.fields).filter((f) => CATEGORY_FIELDS.includes(f)) : old?.fields ?? (parent ? [] : ['name', 'description', 'payee', 'items']),
+    };
+    const row = id ? await tx.expenseCategory.update({ where: { id }, data }) : await tx.expenseCategory.create({ data: { ...data, sort: 100 } });
+    if (old && old.group !== group) await tx.expenseCategory.updateMany({ where: { parent_id: id }, data: { group } });
+    const text = old ? changes(old, data, { name: 'Name', group: 'Group', fields: 'Form fields', active: `${old.name} active` }) : `Category ${parent ? `${parent.name} › ` : ''}${name} added`;
+    if (text) await this.core.log(tx, 'settings', row.id, 'category', text, actor.name);
+    return row;
   }
 
   saveMaterialCategory(actor: Actor, dto: any, id?: string) {

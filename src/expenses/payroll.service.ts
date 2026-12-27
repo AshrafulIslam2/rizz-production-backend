@@ -189,31 +189,34 @@ export class PayrollService {
   }
 
   async create(actor: Actor, dto: any) {
-    const id = await this.core.write(async (tx) => {
-      const data = await this.profile(tx, dto);
-      const salary = money(dto?.monthly_salary, 'Monthly salary', { required: true });
-      const start = monthValue(dto?.payroll_start, 'Salary start month') ?? this.defaultStart(data.joining_date);
-      if (start > addMonths(monthOf(dhakaToday()), 1)) throw new BadRequestException('The salary start month is too far ahead.');
-      if (dto?.confirm_duplicate !== true) {
-        const twin = await tx.employee.findFirst({ where: { name: { equals: data.name, mode: 'insensitive' }, ...(data.phone ? { OR: [{ phone: data.phone }, { phone: null }] } : {}) } });
-        if (twin) throw duplicate(`${twin.name} (${twin.emp_no}) is already on the list.`, [{ id: twin.id, no: twin.emp_no, type: 'employee', name: twin.name }]);
-      }
-      const e = await tx.employee.create({
-        data: {
-          ...data, emp_no: await this.core.nextNo(tx, 'EMP'), payroll_start: start, created_by: actor.name, costing_id: s(dto?.costing_id, 60),
-          revisions: { create: { monthly_salary: salary, effective_from: data.joining_date ?? monthStart(start), note: 'Starting salary', created_by: actor.name } },
-        },
-      });
-      await this.remember(tx, 'department', data.department);
-      await this.remember(tx, 'designation', data.designation);
-      if (data.photo_id) await this.core.linkFiles(tx, [data.photo_id], 'employee', e.id);
-      await this.core.linkFiles(tx, dto?.attachment_ids, 'employee', e.id);
-      await this.core.log(tx, 'employee', e.id, 'created', `${e.name}, ${tk(salary)} a month, salary counted from ${monthLabel(start, true)}`, actor.name);
-      await this.opening(tx, actor, e, dto);
-      await this.sync(tx, e.id, actor.name);
-      return e.id as string;
-    });
+    const id = await this.core.write((tx) => this.createTx(tx, actor, dto));
     return this.one(id);
+  }
+
+  /** emp_no: the ID this person already has on paper. Only the Excel import gives one. */
+  async createTx(tx: any, actor: Actor, dto: any, emp_no?: string | null): Promise<string> {
+    const data = await this.profile(tx, dto);
+    const salary = money(dto?.monthly_salary, 'Monthly salary', { required: true });
+    const start = monthValue(dto?.payroll_start, 'Salary start month') ?? this.defaultStart(data.joining_date);
+    if (start > addMonths(monthOf(dhakaToday()), 1)) throw new BadRequestException('The salary start month is too far ahead.');
+    if (dto?.confirm_duplicate !== true) {
+      const twin = await tx.employee.findFirst({ where: { name: { equals: data.name, mode: 'insensitive' }, ...(data.phone ? { OR: [{ phone: data.phone }, { phone: null }] } : {}) } });
+      if (twin) throw duplicate(`${twin.name} (${twin.emp_no}) is already on the list.`, [{ id: twin.id, no: twin.emp_no, type: 'employee', name: twin.name }]);
+    }
+    const e = await tx.employee.create({
+      data: {
+        ...data, emp_no: emp_no || await this.core.nextNo(tx, 'EMP'), payroll_start: start, created_by: actor.name, costing_id: s(dto?.costing_id, 60),
+        revisions: { create: { monthly_salary: salary, effective_from: data.joining_date ?? monthStart(start), note: 'Starting salary', created_by: actor.name } },
+      },
+    });
+    await this.remember(tx, 'department', data.department);
+    await this.remember(tx, 'designation', data.designation);
+    if (data.photo_id) await this.core.linkFiles(tx, [data.photo_id], 'employee', e.id);
+    await this.core.linkFiles(tx, dto?.attachment_ids, 'employee', e.id);
+    await this.core.log(tx, 'employee', e.id, 'created', `${e.name}, ${tk(salary)} a month, salary counted from ${monthLabel(start, true)}`, actor.name);
+    await this.opening(tx, actor, e, dto);
+    await this.sync(tx, e.id, actor.name);
+    return e.id as string;
   }
 
   private defaultStart(joining: string | null) {
@@ -423,46 +426,54 @@ export class PayrollService {
       }
       const batch = list.length > 1 ? `SAL-${Date.now().toString(36)}` : null;
       for (const [i, r] of list.entries()) {
-        const emp = await this.get(tx, r.employee_id);
-        let doc = await tx.expense.findUnique({ where: { auto_key: `SAL:${emp.id}:${month}` } });
-        if (!doc) { await this.sync(tx, emp.id, actor.name); doc = await tx.expense.findUnique({ where: { auto_key: `SAL:${emp.id}:${month}` } }); }
-        if (!doc || doc.status === 'void') throw new BadRequestException(`${emp.name} has no salary for ${monthLabel(month, true)}.`);
-        const rows = await this.payments.rows(tx, [{ ...r, attachment_ids: r.attachment_ids ?? (i === 0 ? dto?.attachment_ids : []) }]);
-        const extra = round2(rows[0].amount - doc.due);
-        if (extra > CENT && dto?.extra_as_advance !== true) {
-          throw new BadRequestException(`${emp.name}: only ${tk(doc.due)} is left of ${monthLabel(month, true)}. Tick "keep the extra as advance" to pay ${tk(rows[0].amount)}.`);
-        }
-        await this.payments.post(tx, actor, {
-          rows, date, purpose: 'salary', targets: [{ id: doc.id, amount: doc.due }], allowAdvance: true, employee: { id: emp.id, name: emp.name },
-          salary_month: month, week_no: week, batch_id: batch, note: s(dto?.note, 300), client_key: key ? `${key}:${i}` : null, confirm_duplicate: true,
+        await this.payOneTx(tx, actor, { ...r, attachment_ids: r.attachment_ids ?? (i === 0 ? dto?.attachment_ids : []) }, {
+          month, date, week, batch, extra: dto?.extra_as_advance === true, note: s(dto?.note, 300), key: key ? `${key}:${i}` : null,
         });
       }
     });
     return this.sheet({ month });
   }
 
+  /** One person's payment for one salary month. */
+  async payOneTx(tx: any, actor: Actor, r: any, o: { month: string; date: string; week?: number | null; batch?: string | null; extra?: boolean; note?: string | null; key?: string | null }) {
+    const emp = await this.get(tx, r.employee_id);
+    let doc = await tx.expense.findUnique({ where: { auto_key: `SAL:${emp.id}:${o.month}` } });
+    if (!doc) { await this.sync(tx, emp.id, actor.name); doc = await tx.expense.findUnique({ where: { auto_key: `SAL:${emp.id}:${o.month}` } }); }
+    if (!doc || doc.status === 'void') throw new BadRequestException(`${emp.name} has no salary for ${monthLabel(o.month, true)}.`);
+    const rows = await this.payments.rows(tx, [r]);
+    if (round2(rows[0].amount - doc.due) > CENT && !o.extra) {
+      throw new BadRequestException(`${emp.name}: only ${tk(doc.due)} is left of ${monthLabel(o.month, true)}. Tick "keep the extra as advance" to pay ${tk(rows[0].amount)}.`);
+    }
+    await this.payments.post(tx, actor, {
+      rows, date: o.date, purpose: 'salary', targets: [{ id: doc.id, amount: doc.due }], allowAdvance: true, employee: { id: emp.id, name: emp.name },
+      salary_month: o.month, week_no: o.week ?? null, batch_id: o.batch ?? null, note: o.note ?? null, client_key: o.key ?? null, confirm_duplicate: true,
+    });
+  }
+
   // ── Advances ──────────────────────────────────────────────────────────────
 
   async giveAdvance(actor: Actor, dto: any) {
     mustHave(actor, 'pay');
-    await this.core.write(async (tx) => {
-      const key = s(dto?.client_key, 80);
-      if (await this.payments.repeated(tx, key)) return;
-      const emp = await this.get(tx, dto?.employee_id);
-      const rows = await this.payments.rows(tx, dto?.payments);
-      if (!rows.length) throw new BadRequestException('Enter the advance amount.');
-      const monthly = money(dto?.monthly_adjust, 'Monthly adjustment');
-      const total = sum(rows, (r) => r.amount);
-      if (monthly > total + CENT) throw new BadRequestException('The monthly adjustment is more than the advance.');
-      const made = await this.payments.post(tx, actor, {
-        rows, date: dayValue(dto?.date ?? dhakaToday(), 'Date', { required: true })!, purpose: 'advance', allowAdvance: true,
-        employee: { id: emp.id, name: emp.name }, reason: s(dto?.reason, 300), monthly_adjust: monthly || null, client_key: key,
-        note: s(dto?.note, 500), confirm_duplicate: dto?.confirm_duplicate === true,
-      });
-      await this.core.linkFiles(tx, dto?.attachment_ids, 'payment', made[0].id);
-      await this.core.log(tx, 'employee', emp.id, 'advance', `Advance ${tk(total)} on ${dayLabel(made[0].date)}${s(dto?.reason) ? ` — ${s(dto.reason)}` : ''}`, actor.name);
-    });
+    await this.core.write((tx) => this.giveAdvanceTx(tx, actor, dto));
     return this.advances({});
+  }
+
+  async giveAdvanceTx(tx: any, actor: Actor, dto: any) {
+    const key = s(dto?.client_key, 80);
+    if (await this.payments.repeated(tx, key)) return;
+    const emp = await this.get(tx, dto?.employee_id);
+    const rows = await this.payments.rows(tx, dto?.payments);
+    if (!rows.length) throw new BadRequestException('Enter the advance amount.');
+    const monthly = money(dto?.monthly_adjust, 'Monthly adjustment');
+    const total = sum(rows, (r) => r.amount);
+    if (monthly > total + CENT) throw new BadRequestException('The monthly adjustment is more than the advance.');
+    const made = await this.payments.post(tx, actor, {
+      rows, date: dayValue(dto?.date ?? dhakaToday(), 'Date', { required: true })!, purpose: 'advance', allowAdvance: true,
+      employee: { id: emp.id, name: emp.name }, reason: s(dto?.reason, 300), monthly_adjust: monthly || null, client_key: key,
+      note: s(dto?.note, 500), confirm_duplicate: dto?.confirm_duplicate === true,
+    });
+    await this.core.linkFiles(tx, dto?.attachment_ids, 'payment', made[0].id);
+    await this.core.log(tx, 'employee', emp.id, 'advance', `Advance ${tk(total)} on ${dayLabel(made[0].date)}${s(dto?.reason) ? ` — ${s(dto.reason)}` : ''}`, actor.name);
   }
 
   async setMonthlyAdjust(actor: Actor, paymentId: string, value: unknown) {

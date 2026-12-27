@@ -183,12 +183,12 @@ export function salaryTable(books: Books, docs: Doc[], title = 'Salary by employ
   return {
     key: 'salary', title, empty: 'No salary in this period.',
     cols: [text('month', 'Month', 12), text('name', 'Employee', 24), text('place', 'Location', 12), { key: 'days', label: 'Days', type: 'text', width: 8 }, money('basic', 'Basic'), money('overtime', 'Overtime'), money('allowance', 'Allowance'), money('bonus', 'Bonus'), money('deduction', 'Deduction'), money('total', 'Total Payable'), money('cash', 'Paid (weekly + final)'), money('advance', 'Advance Adjusted'), money('due', 'Final Due'), text('status', 'Status', 12)],
-    rows: [...docs].filter((d) => d.kind === 'salary').sort((a, b) => (a.month !== b.month ? (a.month! < b.month! ? -1 : 1) : (a.party_name ?? '').localeCompare(b.party_name ?? ''))).map((d) => {
+    rows: [...docs].filter((d) => d.head === 'salary').sort((a, b) => (a.month !== b.month ? (a.month! < b.month! ? -1 : 1) : (a.party_name ?? '').localeCompare(b.party_name ?? ''))).map((d) => {
       const m = d.meta ?? {};
       const paid = books.settledBy(d, upTo);
       const cash = books.cashOn(d, upTo);
       const due = round2(Math.max(0, d.total - paid));
-      return { _id: d.id, month: d.month ? monthLabel(d.month) : '', name: d.party_name, place: place(d), days: `${m.days ?? ''}/${m.month_days ?? ''}`, basic: m.basic ?? 0, overtime: m.overtime ?? 0, allowance: m.allowance ?? 0, bonus: m.bonus ?? 0, deduction: m.deduction ?? 0, total: d.total, cash, advance: round2(paid - cash), due, status: due < CENT ? 'Paid' : paid > CENT ? 'Partial Paid' : 'Due' };
+      return { _id: d.id, month: d.month ? monthLabel(d.month) : '', name: d.party_name ?? d.name, place: place(d), days: m.month_days ? `${m.days ?? ''}/${m.month_days}` : '', basic: m.basic ?? d.total, overtime: m.overtime ?? 0, allowance: m.allowance ?? 0, bonus: m.bonus ?? 0, deduction: m.deduction ?? 0, total: d.total, cash, advance: round2(paid - cash), due, status: due < CENT ? 'Paid' : paid > CENT ? 'Partial Paid' : 'Due' };
     }),
   };
 }
@@ -227,9 +227,10 @@ export function bonusTable(books: Books, docs: Doc[], upTo: string | null = null
   return {
     key: 'bonus', title: 'Eid bonus', empty: 'No bonus in this period.',
     cols: [text('no', 'Bonus ID', 12), date(), text('name', 'Employee', 24), text('type', 'Bonus Type', 16), { key: 'year', label: 'Year', type: 'text', width: 7 }, money('salary', 'Monthly Salary', false), text('rate', 'Percentage', 11), money('total', 'Total Payable'), money('paid', 'Paid'), money('due', 'Due'), text('status', 'Status', 12)],
-    rows: docs.filter((d) => d.kind === 'bonus').sort(byDate).map((d) => {
+    rows: docs.filter((d) => d.head === 'bonus').sort(byDate).map((d) => {
+      const old = d.kind !== 'bonus';
       const paid = books.settledBy(d, upTo); const due = round2(Math.max(0, d.total - paid));
-      return { _id: d.id, no: d.expense_no, date: d.date, name: d.party_name, type: d.meta?.label || BONUS_TYPES[d.meta?.type] || '', year: String(d.meta?.year ?? ''), salary: d.meta?.monthly_salary ?? 0, rate: d.meta?.percent != null ? `${d.meta.percent}%` : 'Fixed', total: d.total, paid, due, status: due < CENT ? 'Paid' : paid > CENT ? 'Partial Paid' : 'Due' };
+      return { _id: d.id, no: d.expense_no, date: d.date, name: d.party_name ?? d.name, type: old ? d.name : d.meta?.label || BONUS_TYPES[d.meta?.type] || '', year: old ? d.date.slice(0, 4) : String(d.meta?.year ?? ''), salary: old ? null : d.meta?.monthly_salary ?? 0, rate: old ? '' : d.meta?.percent != null ? `${d.meta.percent}%` : 'Fixed', total: d.total, paid, due, status: due < CENT ? 'Paid' : paid > CENT ? 'Partial Paid' : 'Due' };
     }),
   };
 }
@@ -344,8 +345,8 @@ export function build(type: string, ctx: Ctx): Built {
     case 'category': { notes.push(basisNote); return done([categoryTable(books, entries, basis)]); }
     case 'factory': case 'showroom': {
       const mine = docs.filter((d) => d.location_type === type && ['expense', 'salary', 'bonus'].includes(d.kind));
-      const bills = mine.filter((d) => d.kind === 'expense');
-      const people = mine.filter((d) => d.kind !== 'expense');
+      const bills = mine.filter((d) => d.kind === 'expense' && !['salary', 'bonus'].includes(d.head));
+      const people = mine.filter((d) => !bills.includes(d));
       const by = new Map<string, { name: string; count: number; total: number; paid: number; due: number }>();
       for (const d of mine) {
         const name = d.kind === 'salary' ? 'Employee Salary' : d.kind === 'bonus' ? 'Eid Bonus' : d.category_name ?? 'Other';
@@ -391,7 +392,7 @@ export function build(type: string, ctx: Ctx): Built {
       return done([t], { cards: [group('Total outstanding due', () => true), group('Suppliers', (d) => !!d.supplier_id), group('Employees', (d) => !!d.employee_id), group('Others', (d) => !d.supplier_id && !d.employee_id)], notes: ['Dues as of today.'] });
     }
     case 'salary': {
-      const mine = docs.filter((d) => d.kind === 'salary');
+      const mine = docs.filter((d) => d.head === 'salary');
       return done([salaryTable(books, mine)], { cards: [{ label: 'Total payable', value: sum(mine, (d) => d.total) }, { label: 'Paid', value: sum(mine, (d) => books.settledBy(d, null)) }, { label: 'Due', value: sum(mine, (d) => books.dueOn(d, null)) }], notes: ['Weekly payments are part of the monthly salary; they are never added on top.'] });
     }
     case 'advance': {
@@ -403,7 +404,7 @@ export function build(type: string, ctx: Ctx): Built {
       return done([overtimeTable(ctx.overtime)], { cards: [{ label: 'Approved overtime', value: sum(live, (o) => o.amount) }, { label: 'Paid', value: sum(live, (o) => o.paid ?? 0) }], notes: ['Approved overtime is paid with the salary of its month.'] });
     }
     case 'bonus': {
-      const mine = docs.filter((d) => d.kind === 'bonus');
+      const mine = docs.filter((d) => d.head === 'bonus');
       return done([bonusTable(books, mine)], { cards: [{ label: 'Total bonus', value: sum(mine, (d) => d.total) }, { label: 'Paid', value: sum(mine, (d) => books.settledBy(d, null)) }, { label: 'Due', value: sum(mine, (d) => books.dueOn(d, null)) }] });
     }
     case 'machine': {
